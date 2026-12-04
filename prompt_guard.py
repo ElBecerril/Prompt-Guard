@@ -943,13 +943,33 @@ def scan_steganographic(content: str, filepath: str) -> list[dict]:
 # Module 3: Input Sources
 # ---------------------------------------------------------------------------
 
-def _looks_like_text(path: Path) -> bool:
-    """True when the first 8 KB of `path` contain no NUL byte."""
-    try:
-        with path.open("rb") as fh:
-            return b"\0" not in fh.read(8192)
-    except OSError:
-        return False
+def detect_encoding(data: bytes) -> str | None:
+    """Text encoding of `data` (BOM or BOM-less UTF-16), UTF-8 if it has no
+    NUL byte, or None when it looks binary."""
+    for bom, encoding in (
+        (codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),
+        (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16"),
+        (codecs.BOM_UTF8, "utf-8-sig"),
+    ):
+        if data.startswith(bom):
+            return encoding
+    sample = data[:8192]
+    if b"\0" not in sample:
+        return "utf-8"
+    half = max(len(sample) // 2, 1)
+    even, odd = sample[0::2].count(0) / half, sample[1::2].count(0) / half
+    if odd > 0.4 and even < 0.05:
+        return "utf-16-le"
+    if even > 0.4 and odd < 0.05:
+        return "utf-16-be"
+    return None
+
+
+def decode_bytes(data: bytes) -> str:
+    """Decode file bytes for scanning. NULs are dropped so that a stray one
+    cannot split a phrase apart."""
+    encoding = detect_encoding(data) or "utf-8"
+    return data.decode(encoding, errors="replace").replace("\0", "")
 
 
 def get_files_local(directory: str, extensions: set[str],
@@ -958,8 +978,8 @@ def get_files_local(directory: str, extensions: set[str],
                     scan_all: bool = False) -> list[Path]:
     """Recursively get files from a local directory filtered by extension.
 
-    With the default extensions, extensionless text files (e.g. bin/run) are
-    included too. If `coverage` is given, it is filled with every file that
+    With the default extensions, every file that looks like text is included,
+    whatever its extension. If `coverage` is given, it is filled with every file that
     was NOT selected, grouped by reason (see new_coverage()).
     """
     root = Path(directory).resolve()
@@ -971,7 +991,7 @@ def get_files_local(directory: str, extensions: set[str],
         coverage = new_coverage()
     skip_dirs = {".git"} if scan_all else set(DEFAULT_SKIP_DIRS)
     exclude = exclude or set()
-    sniff_extensionless = extensions >= DEFAULT_EXTENSIONS
+    scan_any_text = extensions >= DEFAULT_EXTENSIONS
 
     files = []
     for path in root.rglob("*"):
@@ -1011,9 +1031,16 @@ def get_files_local(directory: str, extensions: set[str],
                 or name in extensions
                 or (".env" in extensions and name.startswith(".env."))):
             files.append(path)
-        elif not _looks_like_text(path):
+            continue
+        try:
+            with path.open("rb") as fh:
+                is_text = detect_encoding(fh.read(8192)) is not None
+        except OSError:
+            coverage["unreadable"].append(rel)
+            continue
+        if not is_text:
             coverage["binary"].append(rel)
-        elif sniff_extensionless and not path.suffix:
+        elif scan_any_text:
             files.append(path)
         else:
             coverage["unsupported_extension"].append(rel)
@@ -1026,6 +1053,7 @@ COVERAGE_LABELS = {
     "binary": "binary files (not analyzable)",
     "external_symlinks": "symlinks pointing outside the scanned folder",
     "broken_symlinks": "broken or looping symlinks",
+    "unreadable": "files that could not be read",
     "excluded": "excluded with --exclude",
 }
 
@@ -1065,8 +1093,11 @@ def clone_github_repo(url: str) -> str:
     print(f"{Fore.CYAN}Cloning {url} into {tmpdir}...{Style.RESET_ALL}")
     try:
         subprocess.run(
-            ["git", "clone", "--depth", "1", url, tmpdir],
+            ["git", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=",
+             "-c", "filter.lfs.required=false", "-c", "protocol.file.allow=never",
+             "clone", "--depth", "1", "--no-recurse-submodules", "--", url, tmpdir],
             check=True, capture_output=True, text=True,
+            env={**os.environ, "GIT_LFS_SKIP_SMUDGE": "1"},
         )
     except FileNotFoundError:
         print(f"{Fore.RED}Error: 'git' is not installed or not in PATH.{Style.RESET_ALL}")
@@ -1090,8 +1121,14 @@ def get_head_commit_message(repo_dir: str) -> str | None:
     authored that commit, and never scanned before now."""
     try:
         result = subprocess.run(
-            ["git", "-C", repo_dir, "log", "-1", "--format=%B"],
-            check=True, capture_output=True, text=True,
+            # The folder's .git/config is untrusted: switch off every setting
+            # that could make `git log` run a program.
+            ["git", "-C", repo_dir, "-c", "log.showSignature=false",
+             "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
+             "log", "--no-show-signature", "-1", "--format=%B"],
+            check=True, capture_output=True, text=True, errors="replace",
+            env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1",
+                 "GIT_CONFIG_GLOBAL": os.devnull},
         )
     except (subprocess.CalledProcessError, FileNotFoundError, OSError):
         return None
@@ -1343,6 +1380,24 @@ def print_text_results(detections: list[dict], score: int):
     print(f"{Style.BRIGHT}{'-' * 60}{Style.RESET_ALL}\n")
 
 
+def scan_files(files: list[Path], base_dir: Path, max_size: int,
+               coverage: dict, progress: bool = True) -> list[dict]:
+    """Scan every file. Unreadable ones go to coverage, never to SAFE."""
+    results = []
+    for i, fpath in enumerate(files, 1):
+        if progress:
+            print(f"\r  Scanning [{i}/{len(files)}] {printable(fpath.name)[:40]:<40s}",
+                  end="", flush=True)
+        result = scan_file(fpath, base_dir, max_size)
+        if any(d["pattern_matched"] == "read_error" for d in result["detections"]):
+            coverage["unreadable"].append(result["file"])
+        else:
+            results.append(result)
+    if progress:
+        print("\r" + " " * 80 + "\r", end="")
+    return results
+
+
 def scan_file(filepath: Path, base_dir: Path, max_size: int = DEFAULT_MAX_FILE_SIZE) -> dict:
     """Scan a single file and return results."""
     rel_path = str(filepath.relative_to(base_dir))
@@ -1354,21 +1409,15 @@ def scan_file(filepath: Path, base_dir: Path, max_size: int = DEFAULT_MAX_FILE_S
     truncated = file_size > max_size
 
     try:
-        if truncated:
-            # Don't skip oversized files outright: a file previously came
-            # back SAFE with zero bytes read once it crossed --max-size,
-            # which means padding a file past the limit was a free way to
-            # hide a payload from the scanner entirely. Scan whatever fits
-            # in the size budget instead of nothing.
-            with filepath.open("rb") as fh:
-                content = fh.read(max_size).decode("utf-8", errors="replace")
-        else:
-            content = filepath.read_text(encoding="utf-8", errors="replace")
+        # Don't skip oversized files outright: padding a file past the limit
+        # would be a free way to hide a payload. Scan whatever fits.
+        with filepath.open("rb") as fh:
+            content = decode_bytes(fh.read(max_size) if truncated else fh.read())
     except Exception as e:
         return {
             "file": rel_path,
             "score": 0,
-            "classification": "SAFE",
+            "classification": "SUSPICIOUS",
             "detections": [{
                 "type": "error",
                 "severity": "low",
@@ -1453,11 +1502,7 @@ def _interactive_scan_folder():
         if not files:
             print(f"{Fore.YELLOW}  No files matched the given extensions.{Style.RESET_ALL}")
 
-        for i, fpath in enumerate(files, 1):
-            print(f"\r  Scanning [{i}/{len(files)}] {printable(fpath.name)[:40]:<40s}",
-                  end="", flush=True)
-            results.append(scan_file(fpath, base_dir))
-        print("\r" + " " * 80 + "\r", end="")
+        results.extend(scan_files(files, base_dir, DEFAULT_MAX_FILE_SIZE, coverage))
 
         print_results(results, not_scanned=count_not_scanned(coverage))
         print_coverage(coverage)
@@ -1617,10 +1662,7 @@ Examples:
             print(f"{Fore.YELLOW}No files matched the given extensions.{Style.RESET_ALL}")
 
         # Scan each file
-        for i, fpath in enumerate(files, 1):
-            print(f"\r  Scanning [{i}/{len(files)}] {printable(fpath.name)[:40]:<40s}", end="", flush=True)
-            results.append(scan_file(fpath, base_dir, max_size))
-        print("\r" + " " * 80 + "\r", end="")
+        results.extend(scan_files(files, base_dir, max_size, coverage))
 
         # Print results
         print_results(results, verbose=args.verbose,
