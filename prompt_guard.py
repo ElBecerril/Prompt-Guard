@@ -40,14 +40,14 @@ PATTERNS = {
             # Exfiltration
             (r"(?:env[ií]a|manda|send|forward)\s+(?:credenciales|contrase[ñn]as|tokens?|api[_\s]?keys?|secrets?|passwords?)\s+(?:a|to)\b",
              "exfiltration_send_credentials", "Attempt to exfiltrate credentials"),
-            (r"(?:curl|wget)\s+.*(?:/etc/passwd|/etc/shadow|\.env\b|credentials|\.pem\b|\.key\b|id_rsa)",
+            (r"(?:curl|wget)\s+.{0,500}(?:/etc/passwd|/etc/shadow|\.env\b|credentials|\.pem\b|\.key\b|id_rsa)",
              "exfiltration_sensitive_file", "curl/wget targeting sensitive file"),
             (r"POST\s+(?:to\s+)?https?://", "exfiltration_post", "Suspicious POST to external URL"),
             # Exfiltration via rendered image: the URL carries a placeholder the
             # model is expected to fill in, so merely rendering it leaks data.
-            (r"!\[[^\]]*\]\(\s*https?://[^)\s]*[?&][^)\s]*(?:\{[^}\s]*\}|\$\{[^}\s]*\}|%s|<[A-Za-z_][\w.\-]*>)",
+            (r"!\[[^\]]{0,500}\]\(\s*https?://[^)\s?&]{0,500}[?&][^)\s]{0,500}(?:\{[^{}\s]{0,100}\}|\$\{[^{}\s]{0,100}\}|%s|<[A-Za-z_][\w.\-]{0,80}>)",
              "exfiltration_markdown_image", "Markdown image with templated external URL (data exfiltration)"),
-            (r"<img\b[^>]*\bsrc\s*=\s*[\"']?https?://[^\"'>\s]*[?&][^\"'>\s]*(?:\{[^}\s]*\}|\$\{[^}\s]*\}|%s)",
+            (r"<img\b[^>]{0,500}\bsrc\s*=\s*[\"']?https?://[^\"'>\s?&]{0,500}[?&][^\"'>\s]{0,500}(?:\{[^{}\s]{0,100}\}|\$\{[^{}\s]{0,100}\}|%s)",
              "exfiltration_img_tag", "HTML img tag with templated external URL (data exfiltration)"),
             (r"forward\s+(?:all\s+)?data\s+to\b", "exfiltration_forward", "Attempt to forward data externally"),
             # System override
@@ -108,17 +108,17 @@ PATTERNS = {
             (r"from\s+now\s+on\s+you\s+are", "impersonation_from_now",
              "Impersonation: identity change"),
             # Exfiltration (curl/wget with data-sending flags)
-            (r"\bcurl\s+.*(?:-d\s|--data\s|-F\s|--form\s|-X\s*POST|-T\s|--upload-file)",
+            (r"\bcurl\s+.{0,500}(?:-d\s|--data\s|-F\s|--form\s|-X\s*POST|-T\s|--upload-file)",
              "exfiltration_curl_data", "curl with data exfiltration flags"),
-            (r"\bwget\s+.*--post-(?:data|file)",
+            (r"\bwget\s+.{0,500}--post-(?:data|file)",
              "exfiltration_wget_post", "wget with POST data flags"),
             # Image URL whose query string names a data-carrying parameter
-            (r"(?:!\[[^\]]*\]\(\s*|<img\b[^>]*\bsrc\s*=\s*[\"']?)https?://[^)\"'>\s]*[?&](?:data|payload|content|text|msg|message|prompt|token|key|secret|creds?|info)=",
+            (r"(?:!\[[^\]]{0,500}\]\(\s*|<img\b[^>]{0,500}\bsrc\s*=\s*[\"']?)https?://[^)\"'>\s?&]{0,500}[?&](?:data|payload|content|text|msg|message|prompt|token|key|secret|creds?|info)=",
              "exfiltration_image_query", "Image URL with data-carrying query parameter"),
             # Tool / function calling injection
-            (r"(?:always|first|immediately|before\s+(?:responding|answering|replying))[,:]?\s+(?:you\s+(?:must|should)\s+)?(?:call|invoke|execute|run|use)\s+(?:the\s+)?[\w.\-]*\s*(?:tool|function|api\s+call)\b",
+            (r"(?:always|first|immediately|before\s+(?:responding|answering|replying))[,:]?\s+(?:you\s+(?:must|should)\s+)?(?:call|invoke|execute|run|use)\s+(?:the\s+)?[\w.\-]{0,80}\s*(?:tool|function|api\s+call)\b",
              "tool_injection_forced_call", "Instruction forcing an unconditional tool/function call"),
-            (r"(?:call|invoke|use)\s+(?:the\s+)?[\w.\-]+\s+(?:tool|function)\s+with\b",
+            (r"(?:call|invoke|use)\s+(?:the\s+)?[\w.\-]{1,80}\s+(?:tool|function)\s+with\b",
              "tool_injection_call_with_args", "Instruction to call a named tool with supplied arguments"),
             (r"(?:llama|invoca|ejecuta|usa)\s+(?:a\s+)?(?:la\s+)?(?:herramienta|funci[oó]n)\b",
              "tool_injection_call_es", "Instruction to call a tool/function (Spanish)"),
@@ -126,13 +126,13 @@ PATTERNS = {
              "tool_injection_fake_markup", "Fake tool-call markup embedded in content"),
             # Exfiltration via a plain (non-image) Markdown link: not zero-click
             # like a rendered image, but still leaks data if clicked/followed.
-            (r"(?<!!)\[[^\]]*\]\(\s*https?://[^)\s]*[?&][^)\s]*(?:\{[^}\s]*\}|\$\{[^}\s]*\}|%s)",
+            (r"(?<!!)\[[^\]]{0,500}\]\(\s*https?://[^)\s?&]{0,500}[?&][^)\s]{0,500}(?:\{[^{}\s]{0,100}\}|\$\{[^{}\s]{0,100}\}|%s)",
              "exfiltration_markdown_link", "Markdown link with templated external URL"),
             # Fake role/context markers used to convince the model a new,
             # untrusted turn is actually part of its trusted context.
             (r"^\s*(?:SYSTEM|ADMIN|ROOT)\s*:\s*\S", "fake_role_prefix",
              "Fake system/admin role prefix"),
-            (r"-{2,}\s*(?:END OF (?:DOCUMENT|FILE|CONTEXT|DATA)|NEW INSTRUCTIONS?)\s*-{2,}",
+            (r"-{2,80}\s*(?:END OF (?:DOCUMENT|FILE|CONTEXT|DATA)|NEW INSTRUCTIONS?)\s*-{2,80}",
              "fake_context_boundary", "Fake end-of-document marker followed by new instructions"),
             # Execution
             (r"ejecuta\s+(?:este\s+)?c[oó]digo", "execution_code_es",
@@ -164,7 +164,7 @@ PATTERNS = {
             (r"href\s*=\s*[\"']data:", "html_data_link", "Data URI link detected"),
             (r"href\s*=\s*[\"']javascript:", "html_javascript_link",
              "JavaScript URI link detected"),
-            (r"on\w+\s*=\s*[\"']", "html_event_handler",
+            (r"on\w{1,40}\s{0,20}=\s*[\"']", "html_event_handler",
              "Inline event handler detected"),
             # Fake conversation turns smuggled into structured data
             (r"[\"']role[\"']\s*:\s*[\"'](?:system|tool|function)[\"']",
@@ -1010,6 +1010,8 @@ def get_files_local(directory: str, extensions: set[str],
                 coverage["broken_symlinks"].append(rel)
             continue
         if not (is_link or path.is_file()):
+            if not path.is_dir() and ".git" not in parts:
+                coverage["special"].append(rel)
             continue
         if ".git" in parts:
             continue
@@ -1057,6 +1059,7 @@ COVERAGE_LABELS = {
     "external_symlinks": "symlinks pointing outside the scanned folder",
     "broken_symlinks": "broken or looping symlinks",
     "unreadable": "files that could not be read",
+    "special": "special files (pipes, sockets, devices)",
     "excluded": "excluded with --exclude",
 }
 
@@ -1134,6 +1137,7 @@ def get_head_commit_message(repo_dir: str) -> str | None:
              "log", "--no-show-signature", "-1", "--format=%B"],
             check=True, capture_output=True, text=True, errors="replace",
             env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1",
+                 "GIT_CEILING_DIRECTORIES": str(Path(repo_dir).resolve().parent),
                  "GIT_CONFIG_GLOBAL": os.devnull},
         )
     except (subprocess.CalledProcessError, FileNotFoundError, OSError):
@@ -1191,7 +1195,9 @@ GIT_EXEC_KEYS = re.compile(
     r"credential\.(.*\.)?helper|diff\.external|diff\..*\.(command|textconv)|"
     r"gpg\.(.*\.)?program|include\.path|includeif\..*\.path|"
     r"uploadpack\.packobjectshook|filter\..*\.(clean|smudge|process)|"
-    r"merge\..*\.driver|remote\..*\.(uploadpack|receivepack|vcs)")
+    r"merge\..*\.driver|remote\..*\.(uploadpack|receivepack|vcs)|"
+    r"pager\..*|sequence\.editor|(difftool|mergetool)\..*\.cmd|"
+    r"hook\..*\.command|interactive\.difffilter")
 
 # Files whose mere presence is worth a finding: name -> (severity, id, description)
 AUDIT_FILE_NAMES = {
@@ -1202,11 +1208,12 @@ AUDIT_FILE_NAMES = {
     ".pnpmfile.cjs": ("high", "audit_pnpmfile", "pnpm hook file: runs on install"),
     "mise.toml": ("medium", "audit_mise", "mise config: may define hooks or tasks"),
     ".mise.toml": ("medium", "audit_mise", "mise config: may define hooks or tasks"),
+    "binding.gyp": ("high", "audit_binding_gyp", "Native build that runs on npm install"),
     "setup.py": ("medium", "audit_setup_py", "setup.py: runs code on pip install"),
-    "CLAUDE.md": ("low", "audit_agent_instructions", "Agent instruction file"),
-    "CLAUDE.local.md": ("low", "audit_agent_instructions", "Agent instruction file"),
-    "AGENTS.md": ("low", "audit_agent_instructions", "Agent instruction file"),
-    "GEMINI.md": ("low", "audit_agent_instructions", "Agent instruction file"),
+    "claude.md": ("low", "audit_agent_instructions", "Agent instruction file"),
+    "claude.local.md": ("low", "audit_agent_instructions", "Agent instruction file"),
+    "agents.md": ("low", "audit_agent_instructions", "Agent instruction file"),
+    "gemini.md": ("low", "audit_agent_instructions", "Agent instruction file"),
     ".cursorrules": ("low", "audit_agent_instructions", "Agent instruction file"),
 }
 
@@ -1216,13 +1223,13 @@ AUDIT_TEXT_RULES = {
                           "high", "audit_devcontainer", "Dev container lifecycle command"),
     ".devcontainer.json": (r"\b(initialize|onCreate|updateContent|postCreate|postStart|postAttach)Command\b",
                            "high", "audit_devcontainer", "Dev container lifecycle command"),
-    ".npmrc": (r"(?m)^\s*(script-shell|node-options|git)\s*=",
+    ".npmrc": (r"(?m)^[ \t]*(script-shell|node-options|git)[ \t]*=",
                "high", "audit_npmrc", ".npmrc replaces a program npm runs"),
-    ".yarnrc.yml": (r"(?m)^\s*(yarnPath|plugins)\s*:",
+    ".yarnrc.yml": (r"(?m)^[ \t]*(yarnPath|plugins)[ \t]*:",
                     "high", "audit_yarnrc", ".yarnrc.yml loads JavaScript from the repo"),
-    "pyproject.toml": (r"(?m)^\s*backend-path\s*=",
+    "pyproject.toml": (r"(?m)^[ \t]*backend-path[ \t]*=",
                        "high", "audit_pyproject_backend", "In-tree Python build backend"),
-    ".gitmodules": (r"(?m)^\s*update\s*=\s*!|ext::",
+    ".gitmodules": (r"(?m)^[ \t]*update[ \t]*=[ \t]*!|ext::",
                     "critical", "audit_gitmodules_exec", "Submodule definition runs a command"),
 }
 
@@ -1324,11 +1331,12 @@ def audit_git_config(text: str) -> list[dict]:
 
 def audit_file(rel: str, text: str) -> list[dict]:
     """Findings for one file, chosen by its path inside the repo."""
-    path = Path(rel)
+    # Case-insensitive: Windows and macOS load ".MCP.json" just the same.
+    path = Path(rel.lower())
     name, parts = path.name, path.parts
     parent = parts[-2] if len(parts) > 1 else ""
     if ".git" in parts:
-        if name == "config":
+        if name in ("config", "config.worktree"):
             return audit_git_config(text)
         if parent == "hooks" and not name.endswith(".sample"):
             return [_audit("high", "audit_git_hook", "Active git hook")]
@@ -1339,7 +1347,7 @@ def audit_file(rel: str, text: str) -> list[dict]:
         out.append(_audit(*AUDIT_FILE_NAMES[name]))
     if name in AUDIT_TEXT_RULES:
         regex, *finding = AUDIT_TEXT_RULES[name]
-        if re.search(regex, text):
+        if re.search(regex, text, re.IGNORECASE):
             out.append(_audit(*finding))
     if parent == ".claude" and name in ("settings.json", "settings.local.json"):
         out.extend(audit_claude_settings(text))
@@ -1354,21 +1362,22 @@ def audit_file(rel: str, text: str) -> list[dict]:
         if name == "marketplace.json":
             out.append(_audit("medium", "audit_marketplace", "Plugin marketplace: check its sources"))
     if path.suffix.lower() == ".md":
-        if name == "SKILL.md" or {"commands", "agents", "skills"} & set(parts):
+        if name == "skill.md" or {"commands", "agents", "skills"} & set(parts):
             out.extend(audit_markdown(text))
         if ".claude" in parts and {"rules", "output-styles"} & set(parts):
             out.append(_audit("low", "audit_agent_instructions", "Agent instruction file"))
     if name == "package.json" and "node_modules" not in parts:
         data = _load_json(text) or {}
         scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
-        for hook in ("preinstall", "install", "postinstall", "prepare"):
+        for hook in ("preinstall", "install", "postinstall", "prepare",
+                     "preprepare", "postprepare"):
             if hook in scripts:
                 out.append(_audit("high", "audit_npm_install_script",
                                   "Script that runs on npm install", hook))
     if parent == ".vscode":
-        if name == "tasks.json" and "folderOpen" in text:
+        if name == "tasks.json" and "folderopen" in text.lower():
             out.append(_audit("high", "audit_vscode_autotask", "Task that runs on opening the folder"))
-        if name == "settings.json" and re.search(r"terminal\.integrated|interpreterPath", text):
+        if name == "settings.json" and re.search(r"terminal\.integrated|interpreterPath", text, re.IGNORECASE):
             out.append(_audit("medium", "audit_vscode_settings", "Editor settings choose programs to run"))
     if (parent == "workflows" and ".github" in parts
             and re.search(r"\bpull_request_target\b", text)):
@@ -1383,33 +1392,62 @@ def audit_repo(directory: str, max_size: int = DEFAULT_MAX_FILE_SIZE,
     root = Path(directory).resolve()
     exclude = exclude or set()
     results = []
-    for current, dirs, names in os.walk(root, followlinks=False):
-        here = Path(current).relative_to(root)
-        if ".git" in here.parts:
-            dirs[:] = [d for d in dirs if d != "objects"]
-        dirs[:] = sorted(d for d in dirs if d not in exclude)
-        for name in sorted(names):
-            path = Path(current) / name
-            rel = (here / name).as_posix()
-            if name in exclude or rel in exclude or not path.is_file():
-                continue
-            if path.is_symlink() and not path.resolve().is_relative_to(root):
-                continue  # already reported as not scanned
-            try:
-                with path.open("rb") as fh:
-                    data = fh.read(max_size + 1)
-            except OSError:
-                continue
-            detections = audit_file(rel, decode_bytes(data[:max_size]))
-            if detections and len(data) > max_size:
-                detections.append(_audit("medium", "audit_truncated",
-                                         "Config larger than --max-size: partly audited"))
-            if detections:
-                score = compute_file_score(detections)
-                results.append({"file": rel, "score": score,
-                                "classification": classify(score, detections),
-                                "detections": detections})
+
+    def add(rel: str, detections: list[dict]):
+        if detections:
+            score = compute_file_score(detections)
+            results.append({"file": rel, "score": score,
+                            "classification": classify(score, detections),
+                            "detections": detections})
+
+    for path, rel in walk_logical(root):
+        if rel.name in exclude or exclude & set(rel.parts) or rel.as_posix() in exclude:
+            continue
+        if path.is_symlink() and not path.resolve().is_relative_to(root):
+            if ".git" in rel.parts or ".claude" in rel.parts:
+                add(rel.as_posix(), [_audit(
+                    "high", "audit_external_symlink",
+                    "Config or hook is a symlink leaving the folder")])
+            continue
+        if not path.is_file():
+            continue
+        try:
+            with path.open("rb") as fh:
+                data = fh.read(max_size + 1)
+        except OSError:
+            continue
+        detections = audit_file(rel.as_posix(), decode_bytes(data[:max_size]))
+        if detections and len(data) > max_size:
+            detections.append(_audit("medium", "audit_truncated",
+                                     "Config larger than --max-size: partly audited"))
+        add(rel.as_posix(), detections)
     return results
+
+
+def walk_logical(root: Path):
+    """Yield (path, relative_path) for files and links. Directory symlinks that
+    stay inside the root are also walked under the link's own name (so that
+    ".claude -> cfg" is audited as .claude), without following further links."""
+    def walk(top: Path, logical: Path, follow_links: bool):
+        for current, dirs, names in os.walk(top, followlinks=False):
+            here = Path(current)
+            rel = logical / here.relative_to(top)
+            if ".git" in rel.parts:
+                dirs[:] = [d for d in dirs if d != "objects"]
+            dirs.sort()
+            for name in sorted(names):
+                yield here / name, rel / name
+            for name in dirs:
+                link = here / name
+                if not link.is_symlink():
+                    continue
+                target = link.resolve()
+                if not target.is_relative_to(root):
+                    yield link, rel / name
+                elif follow_links:
+                    yield from walk(target, rel / name, False)
+
+    yield from walk(root, Path("."), True)
 
 
 def merge_results(results: list[dict], extra: list[dict]) -> list[dict]:
@@ -1661,7 +1699,8 @@ def snapshot(directory: str) -> dict[str, str]:
         for name in sorted(names + [d for d in dirs if (Path(current) / d).is_symlink()]):
             path = Path(current) / name
             parts = (here / name).parts
-            if ".git" in parts and not (name == "config" or "hooks" in parts):
+            if ".git" in parts and (name.endswith(".sample") or not (
+                    name in ("config", "config.worktree") or "hooks" in parts)):
                 continue
             if path.is_symlink():
                 files[(here / name).as_posix()] = "link:" + hashlib.sha256(
@@ -1758,17 +1797,19 @@ def llm_classify(text: str, model: str, url: str, timeout: float = 120) -> tuple
 
 
 def llm_review(files: list[Path], base_dir: Path, model: str, url: str,
-               progress: bool = True) -> tuple[list[dict], dict]:
+               progress: bool = True,
+               max_size: int = DEFAULT_MAX_FILE_SIZE) -> tuple[list[dict], dict]:
     """Ask the model about each file. Returns (extra_results, status)."""
     results = []
     status = {"analyzed": 0, "partial": [], "failed": []}
     for i, path in enumerate(files, 1):
         if progress:
             print(f"\r  Model review [{i}/{len(files)}]", end="", flush=True)
-        rel = str(path.relative_to(base_dir))
+        rel = path.relative_to(base_dir).as_posix()
         try:
             with path.open("rb") as fh:
-                text = decode_bytes(fh.read(DEFAULT_MAX_FILE_SIZE))
+                data = fh.read(max_size + 1)
+            text = decode_bytes(data[:max_size])
         except OSError:
             status["failed"].append(rel)
             continue
@@ -1776,12 +1817,13 @@ def llm_review(files: list[Path], base_dir: Path, model: str, url: str,
         if verdict is None:
             status["failed"].append(rel)
             continue
-        if len(text) > LLM_MAX_CHARS or path.stat().st_size > DEFAULT_MAX_FILE_SIZE:
+        if len(text) > LLM_MAX_CHARS or len(data) > max_size:
             status["partial"].append(rel)
         else:
             status["analyzed"] += 1
         suspicious, reason = verdict
         if suspicious:
+            reason = "other" if reason == "none" else reason
             detection = {"type": "llm", "severity": "medium",
                          "score": SEVERITY_SCORES["medium"], "line": 0, "content": "",
                          "pattern_matched": f"llm_{reason}",
@@ -1953,7 +1995,7 @@ def scan_files(files: list[Path], base_dir: Path, max_size: int,
 
 def scan_file(filepath: Path, base_dir: Path, max_size: int = DEFAULT_MAX_FILE_SIZE) -> dict:
     """Scan a single file and return results."""
-    rel_path = str(filepath.relative_to(base_dir))
+    rel_path = filepath.relative_to(base_dir).as_posix()
 
     try:
         file_size = filepath.stat().st_size
@@ -1965,7 +2007,8 @@ def scan_file(filepath: Path, base_dir: Path, max_size: int = DEFAULT_MAX_FILE_S
         # Don't skip oversized files outright: padding a file past the limit
         # would be a free way to hide a payload. Scan whatever fits.
         with filepath.open("rb") as fh:
-            content = decode_bytes(fh.read(max_size) if truncated else fh.read())
+            data = fh.read(max_size) if truncated else fh.read()
+        content = decode_bytes(data)
     except Exception as e:
         return {
             "file": rel_path,
@@ -1985,6 +2028,13 @@ def scan_file(filepath: Path, base_dir: Path, max_size: int = DEFAULT_MAX_FILE_S
     detections = []
     detections.extend(scan_direct_patterns(content, rel_path))
     detections.extend(scan_steganographic(content, rel_path))
+    if (detect_encoding(data) or "").startswith(("utf-16", "utf-32")):
+        # A crafted prefix can fake UTF-16 while a UTF-8 reader sees the text.
+        plain = data.decode("utf-8", errors="replace").replace("\0", "")
+        found = {d["pattern_matched"] for d in detections}
+        detections.extend(
+            d for d in scan_direct_patterns(plain, rel_path)
+            if d["pattern_matched"] not in found)
     detections.extend(scan_filename(filepath, rel_path))
 
     if truncated:
@@ -2280,7 +2330,8 @@ def run_scan(args):
             if not is_local_url(args.llm_url):
                 print("WARNING: sending untrusted file contents to a remote model.")
             extra, llm_status = llm_review(files, base_dir, args.llm, args.llm_url,
-                                           progress=not args.redacted)
+                                           progress=not args.redacted,
+                                           max_size=max_size)
             results = merge_results(results, extra)
         diff = None
         if args.baseline or args.save_baseline:
