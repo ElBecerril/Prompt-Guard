@@ -73,6 +73,8 @@ The generated `dist/PromptGuard.exe` can be distributed and run with a double-cl
 | **MEDIUM** | Subtle manipulation, hidden iframes/scripts, javascript: links, fake conversation roles |
 | **LOW** | Secrecy indicators ("don't tell the user", "en secreto") |
 
+A `<script` that is only text (in `.py`/`.js`/`.ts` and similar source, or inside Markdown code) is reported as **LOW**, not hidden.
+
 **Steganographic analysis:** acrostics, diagonal patterns, hidden base64/hex/URL-encoding/ROT13, zero-width characters, Unicode Tags (ASCII smuggling), bidirectional control characters (Trojan Source), Unicode homoglyphs (Cyrillic/Greek/fullwidth/mathematical alphanumeric), hidden comments.
 
 **Filename scanning:** the filename itself is checked against the full pattern set *and* the steganographic detectors (homoglyphs, bidi override, confusable ASCII, zero-width padding) -- instructions and visual spoofing can be smuggled in a file or PR name, not just its content.

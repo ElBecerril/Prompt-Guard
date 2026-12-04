@@ -1993,6 +1993,65 @@ def scan_files(files: list[Path], base_dir: Path, max_size: int,
     return results
 
 
+# Source files where "<script" can only be inside a string or comment. JSX/TSX
+# and PHP are left out: a tag there is real markup.
+SCRIPT_IS_TEXT_EXTENSIONS = {
+    ".py", ".js", ".mjs", ".cjs", ".ts", ".rb", ".go", ".rs", ".pl", ".lua",
+}
+
+
+def _markdown_script_is_code(lines: list[str]) -> set[int]:
+    """Line numbers where every "<script" sits in a fenced block or inline code.
+    Anything doubtful is left out, so it keeps its severity."""
+    inert: set[int] = set()
+    fence = ""
+    for number, line in enumerate(lines, 1):
+        stripped = line.lstrip(" ")
+        marker = stripped[:3]
+        if len(line) - len(stripped) <= 3 and marker in ("```", "~~~"):
+            run = stripped[:len(stripped) - len(stripped.lstrip(marker[0]))]
+            if not fence:
+                fence = run
+            elif run.startswith(fence) and not stripped[len(run):].strip():
+                fence = ""
+            continue
+        if "<script" not in line.lower():
+            continue
+        if fence:
+            inert.add(number)
+            continue
+        # A line starting with "<" may be an HTML block, where backticks are
+        # not code; an escaped backtick does not open a span either.
+        segments = line.split("`")
+        if (len(segments) % 2 == 1 and "\\`" not in line
+                and not stripped.startswith("<")
+                and not any("<script" in x.lower() for x in segments[0::2])):
+            inert.add(number)
+    return inert
+
+
+def soften_inert_script_tags(detections: list[dict], rel_path: str,
+                             content: str) -> list[dict]:
+    """Lower (never drop) script-tag findings that are only text."""
+    names = ("html_script", "hidden_comment_html_script")
+    if not any(d["pattern_matched"] in names for d in detections):
+        return detections
+    suffix = Path(rel_path).suffix.lower()
+    if suffix in SCRIPT_IS_TEXT_EXTENSIONS:
+        inert = None  # every line
+    elif suffix == ".md":
+        inert = _markdown_script_is_code(content.split("\n"))
+    else:
+        return detections
+    return [
+        {**d, "severity": "low", "score": SEVERITY_SCORES["low"],
+         "description": "Script tag mentioned in code or text"}
+        if d["pattern_matched"] in names and (inert is None or d["line"] in inert)
+        else d
+        for d in detections
+    ]
+
+
 def scan_file(filepath: Path, base_dir: Path, max_size: int = DEFAULT_MAX_FILE_SIZE) -> dict:
     """Scan a single file and return results."""
     rel_path = filepath.relative_to(base_dir).as_posix()
@@ -2035,6 +2094,7 @@ def scan_file(filepath: Path, base_dir: Path, max_size: int = DEFAULT_MAX_FILE_S
         detections.extend(
             d for d in scan_direct_patterns(plain, rel_path)
             if d["pattern_matched"] not in found)
+    detections = soften_inert_script_tags(detections, rel_path, content)
     detections.extend(scan_filename(filepath, rel_path))
 
     if truncated:
