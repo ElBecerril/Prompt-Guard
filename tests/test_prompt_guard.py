@@ -1908,3 +1908,32 @@ class TestHostileInput:
             "commit", "-q", "--allow-empty", "-m", "padre")
         (tmp_path / "sub").mkdir()
         assert pg.get_head_commit_message(str(tmp_path / "sub")) is None
+
+
+class TestHtmlEventHandler:
+    @staticmethod
+    def _hit(text):
+        return any(d["pattern_matched"] == "html_event_handler"
+                   for d in pg.scan_direct_patterns(text, "x"))
+
+    @pytest.mark.parametrize("text", [
+        '<a onclick="x()">', "<img src=x onerror=alert(1)>", "<svg/onload=x()>",
+        '<a title="a>b" onclick="x">', '<a href="1"onclick="x">',
+        '<img\n  src="a"\n  onerror="x">', "<BODY ONLOAD='x'>",
+    ])
+    def test_real_handlers(self, text):
+        assert self._hit(text)
+
+    @pytest.mark.parametrize("text", [
+        'connection = "x"', 'json_path="x"', 'monto = "5"', 'onclick = "x"',
+        "if a < b: option = 'x'", "<Button onClick={save}>",
+        '<a title="set onload=1">', "<p>version='1'</p>",
+    ])
+    def test_ordinary_code(self, text):
+        assert not self._hit(text)
+
+    @pytest.mark.parametrize("seed", ["<a ", "<a '", '<a "" ', "<aon", "<a on"])
+    def test_no_backtracking_blowup(self, seed):
+        start = datetime.now()
+        pg.scan_direct_patterns(seed * (100_000 // len(seed)), "x")
+        assert (datetime.now() - start).total_seconds() < 20

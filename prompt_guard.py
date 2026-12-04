@@ -164,7 +164,7 @@ PATTERNS = {
             (r"href\s*=\s*[\"']data:", "html_data_link", "Data URI link detected"),
             (r"href\s*=\s*[\"']javascript:", "html_javascript_link",
              "JavaScript URI link detected"),
-            (r"on\w{1,40}\s{0,20}=\s*[\"']", "html_event_handler",
+            (r"<[a-z](?:[^<>\"']|\"[^\"]{0,300}\"|'[^']{0,300}'){0,500}?(?<=[\s/\"'])on[a-z]{3,40}\s{0,20}=(?!\s{0,20}\{)", "html_event_handler",
              "Inline event handler detected"),
             # Fake conversation turns smuggled into structured data
             (r"[\"']role[\"']\s*:\s*[\"'](?:system|tool|function)[\"']",
