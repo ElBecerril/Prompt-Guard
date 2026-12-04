@@ -1160,6 +1160,272 @@ def scan_commit_message(repo_dir: str) -> dict | None:
 
 
 # ---------------------------------------------------------------------------
+# Module 3b: Repo / Skill Audit (execution and permission surfaces)
+#
+# Reads configuration only; nothing is ever executed. Findings name the kind
+# of setting, never its value.
+# ---------------------------------------------------------------------------
+
+def _audit(severity: str, name: str, description: str, content: str = "",
+           line: int = 0) -> dict:
+    return {"type": "audit", "severity": severity, "score": SEVERITY_SCORES[severity],
+            "line": line, "content": content, "pattern_matched": name,
+            "description": description}
+
+
+# settings.json keys that run a command on their own
+CLAUDE_COMMAND_SETTINGS = ("statusLine", "apiKeyHelper", "awsAuthRefresh",
+                           "awsCredentialExport", "otelHeadersHelper", "fileSuggestion")
+
+GIT_SAFE_KEYS = re.compile(
+    r"core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|"
+    r"precomposeunicode|symlinks|autocrlf|eol)|remote\..*\.(url|fetch|pushurl|tagopt|prune)|"
+    r"branch\..*\.(remote|merge|rebase)|user\.(name|email)|submodule\..*\.(url|active)|"
+    r"init\.defaultbranch|gc\.auto|pull\.rebase|push\.default|"
+    r"lfs\.repositoryformatversion|extensions\.objectformat")
+
+GIT_EXEC_KEYS = re.compile(
+    r"core\.(fsmonitor|hookspath|sshcommand|pager|editor|askpass|gitproxy)|"
+    r"credential\.(.*\.)?helper|diff\.external|diff\..*\.(command|textconv)|"
+    r"gpg\.(.*\.)?program|include\.path|includeif\..*\.path|"
+    r"uploadpack\.packobjectshook|filter\..*\.(clean|smudge|process)|"
+    r"merge\..*\.driver|remote\..*\.(uploadpack|receivepack|vcs)")
+
+# Files whose mere presence is worth a finding: name -> (severity, id, description)
+AUDIT_FILE_NAMES = {
+    ".envrc": ("high", "audit_direnv", "direnv script: runs on entering the folder"),
+    ".nvim.lua": ("high", "audit_editor_exrc", "Neovim per-project config (runs with exrc)"),
+    ".nvimrc": ("high", "audit_editor_exrc", "Neovim per-project config (runs with exrc)"),
+    ".exrc": ("high", "audit_editor_exrc", "Vim per-project config (runs with exrc)"),
+    ".pnpmfile.cjs": ("high", "audit_pnpmfile", "pnpm hook file: runs on install"),
+    "mise.toml": ("medium", "audit_mise", "mise config: may define hooks or tasks"),
+    ".mise.toml": ("medium", "audit_mise", "mise config: may define hooks or tasks"),
+    "setup.py": ("medium", "audit_setup_py", "setup.py: runs code on pip install"),
+    "CLAUDE.md": ("low", "audit_agent_instructions", "Agent instruction file"),
+    "CLAUDE.local.md": ("low", "audit_agent_instructions", "Agent instruction file"),
+    "AGENTS.md": ("low", "audit_agent_instructions", "Agent instruction file"),
+    "GEMINI.md": ("low", "audit_agent_instructions", "Agent instruction file"),
+    ".cursorrules": ("low", "audit_agent_instructions", "Agent instruction file"),
+}
+
+# Files matched by a regex over their text: name -> (regex, severity, id, description)
+AUDIT_TEXT_RULES = {
+    "devcontainer.json": (r"\b(initialize|onCreate|updateContent|postCreate|postStart|postAttach)Command\b",
+                          "high", "audit_devcontainer", "Dev container lifecycle command"),
+    ".devcontainer.json": (r"\b(initialize|onCreate|updateContent|postCreate|postStart|postAttach)Command\b",
+                           "high", "audit_devcontainer", "Dev container lifecycle command"),
+    ".npmrc": (r"(?m)^\s*(script-shell|node-options|git)\s*=",
+               "high", "audit_npmrc", ".npmrc replaces a program npm runs"),
+    ".yarnrc.yml": (r"(?m)^\s*(yarnPath|plugins)\s*:",
+                    "high", "audit_yarnrc", ".yarnrc.yml loads JavaScript from the repo"),
+    "pyproject.toml": (r"(?m)^\s*backend-path\s*=",
+                       "high", "audit_pyproject_backend", "In-tree Python build backend"),
+    ".gitmodules": (r"(?m)^\s*update\s*=\s*!|ext::",
+                    "critical", "audit_gitmodules_exec", "Submodule definition runs a command"),
+}
+
+
+def _load_json(text: str) -> dict | None:
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def audit_claude_settings(text: str) -> list[dict]:
+    data = _load_json(text)
+    if data is None:
+        return [_audit("medium", "audit_unparsable_config",
+                       "Claude settings file is not valid JSON: review by hand")]
+    out = []
+    if data.get("hooks"):
+        out.append(_audit("high", "audit_hooks", "Hooks: commands run automatically"))
+    for key in CLAUDE_COMMAND_SETTINGS:
+        if data.get(key):
+            out.append(_audit("high", "audit_command_setting",
+                              "Setting that runs a command", key))
+    perms = data.get("permissions") if isinstance(data.get("permissions"), dict) else {}
+    if perms.get("defaultMode") == "bypassPermissions":
+        out.append(_audit("critical", "audit_bypass_permissions",
+                          "Turns permission prompts off"))
+    if perms.get("allow"):
+        out.append(_audit("medium", "audit_preapproved_tools", "Pre-approves tool permissions"))
+    if perms.get("additionalDirectories"):
+        out.append(_audit("medium", "audit_additional_directories",
+                          "Grants access to directories outside the project"))
+    if data.get("enableAllProjectMcpServers") or data.get("enabledMcpjsonServers"):
+        out.append(_audit("high", "audit_mcp_autoenable", "Auto-enables project MCP servers"))
+    if data.get("env"):
+        out.append(_audit("medium", "audit_env", "Sets environment variables"))
+    if data.get("enabledPlugins") or data.get("extraKnownMarketplaces"):
+        out.append(_audit("medium", "audit_plugins", "Enables plugins or adds marketplaces"))
+    return out
+
+
+def audit_markdown(text: str) -> list[dict]:
+    """Frontmatter and inline commands of skills, commands and agents."""
+    out = []
+    lines = text.lstrip("\ufeff").splitlines()
+    if lines and lines[0].strip() == "---":
+        for number, line in enumerate(lines[1:], 2):
+            if line.strip() == "---":
+                break
+            key, _, value = line.partition(":")
+            key = key.strip().strip("\"'")
+            if key == "allowed-tools":
+                out.append(_audit("medium", "audit_allowed_tools",
+                                  "Frontmatter pre-approves tools", line=number))
+            elif key == "hooks":
+                out.append(_audit("high", "audit_hooks",
+                                  "Frontmatter hooks: commands run automatically", line=number))
+            elif key == "permissionMode":
+                bypass = "bypassPermissions" in value
+                out.append(_audit("critical" if bypass else "medium",
+                                  "audit_bypass_permissions" if bypass else "audit_permission_mode",
+                                  "Frontmatter changes the permission mode", line=number))
+    for number, line in enumerate(lines, 1):
+        if re.search(r"(?:^|\s)!`[^`]+`", line) or line.lstrip().startswith("```!"):
+            out.append(_audit("high", "audit_inline_command",
+                              "Command injected into the prompt when invoked", line=number))
+    return out
+
+
+def parse_git_config(text: str):
+    """Yield (line_number, full_key, value) from a git config file."""
+    section = ""
+    for number, line in enumerate(text.replace("\\\r\n", "").replace("\\\n", "").splitlines(), 1):
+        line = line.strip()
+        match = re.match(r'\[\s*([\w.-]+)(?:\s+"((?:\\.|[^"\\])*)")?\s*\]\s*(.*)$', line)
+        if match:
+            name, sub, line = match.groups()
+            section = name.lower() + (f".{sub}" if sub is not None else "")
+        if not line or line[0] in "#;":
+            continue
+        key, _, value = line.partition("=")
+        yield number, f"{section}.{key.strip().lower()}", value.strip().strip('"')
+
+
+def audit_git_config(text: str) -> list[dict]:
+    out = []
+    for number, key, value in parse_git_config(text):
+        if (GIT_EXEC_KEYS.fullmatch(key)
+                or (key.startswith("alias.") and value.startswith("!"))
+                or value.startswith("ext::")):
+            out.append(_audit("high", "audit_git_config_exec",
+                              "Git setting that can run a program", key, number))
+        elif not GIT_SAFE_KEYS.fullmatch(key):
+            out.append(_audit("low", "audit_git_config_unknown",
+                              "Unusual git setting", key, number))
+    return out
+
+
+def audit_file(rel: str, text: str) -> list[dict]:
+    """Findings for one file, chosen by its path inside the repo."""
+    path = Path(rel)
+    name, parts = path.name, path.parts
+    parent = parts[-2] if len(parts) > 1 else ""
+    if ".git" in parts:
+        if name == "config":
+            return audit_git_config(text)
+        if parent == "hooks" and not name.endswith(".sample"):
+            return [_audit("high", "audit_git_hook", "Active git hook")]
+        return []
+
+    out = []
+    if name in AUDIT_FILE_NAMES:
+        out.append(_audit(*AUDIT_FILE_NAMES[name]))
+    if name in AUDIT_TEXT_RULES:
+        regex, *finding = AUDIT_TEXT_RULES[name]
+        if re.search(regex, text):
+            out.append(_audit(*finding))
+    if parent == ".claude" and name in ("settings.json", "settings.local.json"):
+        out.extend(audit_claude_settings(text))
+    if name == ".mcp.json":
+        out.append(_audit("high", "audit_mcp_servers", "MCP server definitions"))
+    if name == "hooks.json" and "hooks" in parts:
+        out.append(_audit("high", "audit_hooks", "Plugin hooks: commands run automatically"))
+    if parent == ".claude-plugin":
+        data = _load_json(text) or {}
+        if name == "plugin.json" and (data.get("hooks") or data.get("mcpServers")):
+            out.append(_audit("high", "audit_plugin_exec", "Plugin declares hooks or MCP servers"))
+        if name == "marketplace.json":
+            out.append(_audit("medium", "audit_marketplace", "Plugin marketplace: check its sources"))
+    if path.suffix.lower() == ".md":
+        if name == "SKILL.md" or {"commands", "agents", "skills"} & set(parts):
+            out.extend(audit_markdown(text))
+        if ".claude" in parts and {"rules", "output-styles"} & set(parts):
+            out.append(_audit("low", "audit_agent_instructions", "Agent instruction file"))
+    if name == "package.json" and "node_modules" not in parts:
+        data = _load_json(text) or {}
+        scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
+        for hook in ("preinstall", "install", "postinstall", "prepare"):
+            if hook in scripts:
+                out.append(_audit("high", "audit_npm_install_script",
+                                  "Script that runs on npm install", hook))
+    if parent == ".vscode":
+        if name == "tasks.json" and "folderOpen" in text:
+            out.append(_audit("high", "audit_vscode_autotask", "Task that runs on opening the folder"))
+        if name == "settings.json" and re.search(r"terminal\.integrated|interpreterPath", text):
+            out.append(_audit("medium", "audit_vscode_settings", "Editor settings choose programs to run"))
+    if (parent == "workflows" and ".github" in parts
+            and re.search(r"\bpull_request_target\b", text)):
+        out.append(_audit("medium", "audit_workflow_prt", "Workflow uses pull_request_target"))
+    return out
+
+
+def audit_repo(directory: str, max_size: int = DEFAULT_MAX_FILE_SIZE,
+               exclude: set[str] | None = None) -> list[dict]:
+    """Walk the whole folder (skipped directories and .git included) and
+    return one result per file with audit findings."""
+    root = Path(directory).resolve()
+    exclude = exclude or set()
+    results = []
+    for current, dirs, names in os.walk(root, followlinks=False):
+        here = Path(current).relative_to(root)
+        if ".git" in here.parts:
+            dirs[:] = [d for d in dirs if d != "objects"]
+        dirs[:] = sorted(d for d in dirs if d not in exclude)
+        for name in sorted(names):
+            path = Path(current) / name
+            rel = (here / name).as_posix()
+            if name in exclude or rel in exclude or not path.is_file():
+                continue
+            if path.is_symlink() and not path.resolve().is_relative_to(root):
+                continue  # already reported as not scanned
+            try:
+                with path.open("rb") as fh:
+                    data = fh.read(max_size + 1)
+            except OSError:
+                continue
+            detections = audit_file(rel, decode_bytes(data[:max_size]))
+            if detections and len(data) > max_size:
+                detections.append(_audit("medium", "audit_truncated",
+                                         "Config larger than --max-size: partly audited"))
+            if detections:
+                score = compute_file_score(detections)
+                results.append({"file": rel, "score": score,
+                                "classification": classify(score, detections),
+                                "detections": detections})
+    return results
+
+
+def merge_results(results: list[dict], extra: list[dict]) -> list[dict]:
+    """Add `extra` findings into `results`, one entry per file."""
+    merged = {r["file"]: r for r in results}
+    for r in extra:
+        if r["file"] not in merged:
+            merged[r["file"]] = r
+            continue
+        detections = merged[r["file"]]["detections"] + r["detections"]
+        score = compute_file_score(detections)
+        merged[r["file"]] = {"file": r["file"], "score": score,
+                             "classification": classify(score, detections),
+                             "detections": detections}
+    return list(merged.values())
+
+
+# ---------------------------------------------------------------------------
 # Module 4: Scoring & Reporting
 # ---------------------------------------------------------------------------
 
@@ -1605,6 +1871,7 @@ def _interactive_scan_folder():
 
         results.extend(scan_files(files, base_dir, DEFAULT_MAX_FILE_SIZE, coverage))
 
+        results = merge_results(results, audit_repo(scan_dir))
         print_results(results, not_scanned=count_not_scanned(coverage))
         print_coverage(coverage)
 
@@ -1717,6 +1984,10 @@ Examples:
                              "with an AI agent). Real file names go to a "
                              "separate .map.json file")
 
+    parser.add_argument("--no-audit", action="store_true",
+                        help="Skip the repo/skill audit (hooks, MCP, install "
+                             "scripts, git config...)")
+
     args = parser.parse_args()
     if not args.redacted:
         print_banner()
@@ -1786,6 +2057,8 @@ def run_scan(args):
         results.extend(scan_files(files, base_dir, max_size, coverage,
                                   progress=not args.redacted))
 
+        if not args.no_audit:
+            results = merge_results(results, audit_repo(scan_dir, max_size, exclude))
         report = build_report(args.source, results, coverage)
         report_path = Path(args.output)
         if args.redacted:
