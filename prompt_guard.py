@@ -13,6 +13,7 @@ import sys
 import argparse
 import base64
 import codecs
+import hashlib
 import subprocess
 import tempfile
 import unicodedata
@@ -1087,10 +1088,11 @@ def print_coverage(coverage: dict):
     print()
 
 
-def clone_github_repo(url: str) -> str:
+def clone_github_repo(url: str, quiet: bool = False) -> str:
     """Clone a GitHub repo to a temp directory (shallow clone)."""
     tmpdir = tempfile.mkdtemp(prefix="prompt_guard_")
-    print(f"{Fore.CYAN}Cloning {url} into {tmpdir}...{Style.RESET_ALL}")
+    if not quiet:
+        print(f"{Fore.CYAN}Cloning {url} into {tmpdir}...{Style.RESET_ALL}")
     try:
         subprocess.run(
             ["git", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=",
@@ -1103,9 +1105,11 @@ def clone_github_repo(url: str) -> str:
         print(f"{Fore.RED}Error: 'git' is not installed or not in PATH.{Style.RESET_ALL}")
         sys.exit(1)
     except subprocess.CalledProcessError as e:
-        print(f"{Fore.RED}Error cloning repo: {e.stderr.strip()}{Style.RESET_ALL}")
+        detail = "" if quiet else f": {printable(e.stderr.strip())}"
+        print(f"{Fore.RED}Error cloning repo{detail}{Style.RESET_ALL}")
         sys.exit(1)
-    print(f"{Fore.GREEN}Clone complete.{Style.RESET_ALL}")
+    if not quiet:
+        print(f"{Fore.GREEN}Clone complete.{Style.RESET_ALL}")
     return tmpdir
 
 
@@ -1205,11 +1209,21 @@ def classify_color(classification: str) -> str:
     }.get(classification, "")
 
 
+# Repeats of one pattern past this count add no score (they are still reported).
+MAX_SCORED_REPEATS = 3
+
+
 def compute_file_score(detections: list[dict]) -> int:
     """Compute a 0-100 file score from detections."""
-    if not detections:
-        return 0
-    raw = sum(d["score"] for d in detections)
+    seen: dict[str, int] = {}
+    raw = 0
+    for d in detections:
+        name = d.get("pattern_matched")
+        if name:
+            seen[name] = seen.get(name, 0) + 1
+            if seen[name] > MAX_SCORED_REPEATS:
+                continue
+        raw += d["score"]
     return min(raw, 100)
 
 
@@ -1240,6 +1254,91 @@ def build_report(source: str, results: list[dict],
             for r in flagged
         ],
     }
+
+
+def file_sha256(path: Path) -> str | None:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+# The only detection fields that never carry text from the scanned source. This
+# is an allowlist on purpose: a field added later stays out of redacted output.
+REDACTED_FIELDS = ("type", "severity", "score", "line", "pattern_matched")
+
+
+def redact_report(report: dict, base_dir: Path) -> tuple[dict, dict]:
+    """Return (redacted_report, id_map). File names are attacker-controlled
+    text too, so they become opaque IDs; only id_map holds the real ones."""
+    ids: dict[str, str] = {}
+
+    def file_id(name: str) -> str:
+        return ids.setdefault(name, f"f{len(ids) + 1:04d}")
+
+    findings = []
+    for r in report["findings"]:
+        suffix = Path(r["file"]).suffix.lower()
+        is_file = not r["file"].startswith("<")
+        sha = file_sha256(base_dir / r["file"]) if is_file else None
+        findings.append({
+            "id": file_id(r["file"]),
+            "ext": suffix if suffix in DEFAULT_EXTENSIONS else "other",
+            "sha256": sha[:12] if sha else None,
+            "score": r["score"],
+            "classification": r["classification"],
+            "detections": [{k: d[k] for k in REDACTED_FIELDS}
+                           for d in r["detections"]],
+        })
+    redacted = {
+        "redacted": True,
+        "scan_date": report["scan_date"],
+        "total_files": report["total_files"],
+        "files_flagged": report["files_flagged"],
+        "summary": report["summary"],
+        "not_scanned": {
+            key: [file_id(name) for name in names]
+            for key, names in report["not_scanned"].items()
+        },
+        "findings": findings,
+    }
+    return redacted, {value: key for key, value in ids.items()}
+
+
+def group_detections(detections: list[dict]) -> list[tuple[dict, list[int]]]:
+    """Collapse repeats of the same pattern into (first_detection, lines)."""
+    groups: dict[tuple, tuple[dict, list[int]]] = {}
+    for d in detections:
+        key = (d.get("severity"), d.get("pattern_matched"), d.get("description")
+               if not d.get("pattern_matched") else None)
+        groups.setdefault(key, (d, []))[1].append(d.get("line", 0))
+    return list(groups.values())
+
+
+def format_lines(lines: list[int], limit: int = 12) -> str:
+    shown = ",".join(str(n) for n in lines[:limit])
+    return shown + (",..." if len(lines) > limit else "")
+
+
+def print_redacted(report: dict):
+    """Terminal view of a redacted report: safe to paste into an AI agent."""
+    print("PROMPT GUARD -- redacted results (no text from the scanned source)")
+    for r in sorted(report["findings"], key=lambda x: x["score"], reverse=True):
+        print(f"\n  {r['id']} {r['ext']:7s} {r['classification']:10s} score {r['score']}")
+        for d, lines in group_detections(r["detections"]):
+            print(f"    [{d['severity']}] {d['pattern_matched']} x{len(lines)} "
+                  f"lines {format_lines(lines)}")
+    summary = ", ".join(f"{v} {k}" for k, v in report["summary"].items())
+    print(f"\n  Results: {report['total_files']}  flagged: {report['files_flagged']}"
+          f"  detections: {summary}")
+    skipped = {k: len(v) for k, v in report["not_scanned"].items() if v}
+    if skipped:
+        print("  NOT SCANNED (incomplete): "
+              + ", ".join(f"{k}={v}" for k, v in skipped.items()))
 
 
 # ---------------------------------------------------------------------------
@@ -1287,7 +1386,7 @@ def print_results(results: list[dict], verbose: bool = False,
         color = classify_color(r["classification"])
         print(f"  {color}{r['classification']:12s}{Style.RESET_ALL} "
               f"[score {r['score']:3d}]  {printable(r['file'])}")
-        for d in r["detections"]:
+        for d, lines in group_detections(r["detections"]):
             sev_color = classify_color(
                 "CRITICAL" if d["severity"] == "critical"
                 else "DANGEROUS" if d["severity"] == "high"
@@ -1297,6 +1396,8 @@ def print_results(results: list[dict], verbose: bool = False,
             print(f"    {sev_color}  L{d['line']:<5d} [{d['severity'].upper():8s}] "
                   f"{printable(d['description'])}{Style.RESET_ALL}")
             print(f"             {Fore.WHITE}{printable(d['content'][:120])}{Style.RESET_ALL}")
+            if len(lines) > 1:
+                print(f"             x{len(lines)}, lines {format_lines(lines)}")
         print()
 
     # Show safe files if verbose
@@ -1611,8 +1712,24 @@ Examples:
                         help="Exit with code 3 if any file was not scanned "
                              "and nothing worse was found")
 
+    parser.add_argument("--redacted", "-r", action="store_true",
+                        help="Output no text from the source (safe to share "
+                             "with an AI agent). Real file names go to a "
+                             "separate .map.json file")
+
     args = parser.parse_args()
-    print_banner()
+    if not args.redacted:
+        print_banner()
+        run_scan(args)
+        return
+    try:
+        run_scan(args)
+    except Exception as e:  # a traceback could echo names or content
+        print(f"Error: scan failed ({type(e).__name__})")
+        sys.exit(4)
+
+
+def run_scan(args):
 
     # Parse max file size (MB -> bytes)
     max_size = int(args.max_size * 1024 * 1024)
@@ -1634,22 +1751,26 @@ Examples:
     # Resolve source
     temp_dir = None
     if is_github_url(args.source):
-        temp_dir = clone_github_repo(args.source)
+        temp_dir = clone_github_repo(args.source, quiet=args.redacted)
         scan_dir = temp_dir
     else:
         scan_dir = args.source
+        if args.redacted and not Path(scan_dir).is_dir():
+            print("Error: source is not a valid directory.")
+            sys.exit(1)
 
     base_dir = Path(scan_dir).resolve()
+    say = (lambda *a: None) if args.redacted else print
 
     try:
         # Collect files
-        print(f"{Fore.CYAN}Scanning: {args.source}{Style.RESET_ALL}")
-        print(f"{Fore.CYAN}Extensions: {', '.join(sorted(extensions))}{Style.RESET_ALL}")
-        print(f"{Fore.CYAN}Max file size: {args.max_size:.1f}MB{Style.RESET_ALL}")
+        say(f"{Fore.CYAN}Scanning: {args.source}{Style.RESET_ALL}")
+        say(f"{Fore.CYAN}Extensions: {', '.join(sorted(extensions))}{Style.RESET_ALL}")
+        say(f"{Fore.CYAN}Max file size: {args.max_size:.1f}MB{Style.RESET_ALL}")
         coverage = new_coverage()
         files = get_files_local(scan_dir, extensions, exclude,
                                 coverage=coverage, scan_all=args.all)
-        print(f"{Fore.CYAN}Files found: {len(files)}{Style.RESET_ALL}\n")
+        say(f"{Fore.CYAN}Files found: {len(files)}{Style.RESET_ALL}\n")
 
         results = []
         # Even a --depth 1 clone carries the HEAD commit's message; scan it
@@ -1659,22 +1780,31 @@ Examples:
             results.append(commit_result)
 
         if not files:
-            print(f"{Fore.YELLOW}No files matched the given extensions.{Style.RESET_ALL}")
+            say(f"{Fore.YELLOW}No files matched the given extensions.{Style.RESET_ALL}")
 
         # Scan each file
-        results.extend(scan_files(files, base_dir, max_size, coverage))
+        results.extend(scan_files(files, base_dir, max_size, coverage,
+                                  progress=not args.redacted))
 
-        # Print results
-        print_results(results, verbose=args.verbose,
-                      not_scanned=count_not_scanned(coverage))
-        print_coverage(coverage)
-
-        # Write report
         report = build_report(args.source, results, coverage)
         report_path = Path(args.output)
+        if args.redacted:
+            report, id_map = redact_report(report, base_dir)
+            map_path = report_path.with_suffix(".map.json")
+            map_path.write_text(json.dumps(
+                {"source": args.source, "files": id_map}, indent=2), encoding="utf-8")
+            print_redacted(report)
+        else:
+            print_results(results, verbose=args.verbose,
+                          not_scanned=count_not_scanned(coverage))
+            print_coverage(coverage)
         report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False),
                                encoding="utf-8")
-        print(f"{Fore.GREEN}Report saved to: {report_path.resolve()}{Style.RESET_ALL}\n")
+        if args.redacted:
+            print(f"\nReport: {report_path.name}  (real names in {map_path.name}: "
+                  f"do NOT share it)")
+        else:
+            print(f"{Fore.GREEN}Report saved to: {report_path.resolve()}{Style.RESET_ALL}\n")
     finally:
         # Cleanup temp dir, even if scanning raised or returned early
         if temp_dir:
