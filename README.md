@@ -114,6 +114,13 @@ python prompt_guard.py <source> [options]
   -x, --exclude LIST     Comma-separated files/dirs to exclude
   -a, --all              Also scan normally skipped directories
   --strict               Exit 3 if any file was not scanned
+  -r, --redacted         No text from the source in output or report
+  --no-audit             Skip the repo/skill audit
+  --save-baseline FILE   Save file hashes
+  --baseline FILE        Report new/changed/removed files since FILE
+  --llm MODEL            Extra pass with an Ollama model
+  --llm-url URL          Ollama address (default: http://127.0.0.1:11434)
+  --llm-remote           Allow a non-local --llm-url
 ```
 
 ### Default extensions
@@ -134,6 +141,20 @@ Use `--all` to scan them (`.git` is never walked).
 
 Every scan prints how many files were **not** scanned and why (skipped directory, unlisted extension, binary, symlink pointing outside the folder, excluded); the full list is in the report under `not_scanned`. The exit code reflects only what was scanned.
 
+## Reviewing skills and repos
+
+**Audit** (on by default): reports execution and permission surfaces without running anything and without printing their values -- Claude Code hooks, command settings, `bypassPermissions`, pre-approved tools, inline `` !`cmd` `` in skills/commands, MCP and plugin definitions, npm install scripts, git config keys and active hooks, direnv, Neovim/Vim per-project config, VS Code auto tasks, dev containers and more. A finding means "read this before trusting", not "this is malicious".
+
+**`--redacted`**: safe to paste into an AI assistant. Only IDs, extensions, short hashes, pattern names, severities and line numbers. Real file names go to `<output>.map.json`; do not share it.
+
+**`--save-baseline` / `--baseline`**: after reviewing something, save its hashes; after updating it, see what changed. It never hides findings. Keep the baseline outside the scanned folder.
+
+**`--llm MODEL`**: optional second opinion from a local Ollama model, for instructions phrased without trigger words. The model reads hostile text and can be fooled: it only adds findings (medium), never removes them, and its free text is discarded. Files over 12,000 characters are reported as partially analyzed.
+
+```bash
+python prompt_guard.py ./some-skill --redacted --save-baseline ../some-skill.base.json
+```
+
 ## CI/CD Integration
 
 ```bash
@@ -145,7 +166,8 @@ python prompt_guard.py ./repo && echo "PASS" || echo "ALERT"
 | `0` | No relevant findings |
 | `1` | Medium severity findings |
 | `2` | Critical or high findings |
-| `3` | `--strict` only: no medium+ findings, but some files were not scanned |
+| `3` | `--strict` only: no medium+ findings, but something was not fully analyzed |
+| `4` | `--redacted` only: the scan failed |
 
 ## Example Output
 
