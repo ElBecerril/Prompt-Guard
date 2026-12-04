@@ -112,17 +112,27 @@ python prompt_guard.py <source> [options]
   -e, --extensions LIST  Comma-separated extensions to scan
   -m, --max-size MB      Max file size in MB (default: 1.0)
   -x, --exclude LIST     Comma-separated files/dirs to exclude
+  -a, --all              Also scan normally skipped directories
+  --strict               Exit 3 if any file was not scanned
 ```
 
 ### Default extensions
 
-`.md` `.txt` `.json` `.yaml` `.yml` `.py` `.html` `.htm` `.xml` `.csv` `.rst` `.toml` `.ini` `.cfg` `.conf` `.js` `.ts` `.jsx` `.tsx` `.sh` `.bat` `.ps1` `.ipynb` `.vue` `.svelte` `.env` `.lock` `.svg`
+`.md` `.txt` `.json` `.yaml` `.yml` `.py` `.html` `.htm` `.xml` `.csv` `.rst` `.toml` `.ini` `.cfg` `.conf` `.js` `.ts` `.jsx` `.tsx` `.sh` `.bat` `.ps1` `.ipynb` `.vue` `.svelte` `.env` `.lock` `.svg` `.mjs` `.cjs` `.rb` `.go` `.rs` `.php` `.pl` `.lua` `.bash` `.zsh` `.fish` `.cmd` `.mdc`
+
+With the default list, `.env.*` files and extensionless text files (e.g. `bin/run`) are scanned too.
 
 Also always scanned regardless of extension: `Dockerfile`, `Makefile`, `Jenkinsfile`, `Containerfile`, `Procfile`, `Vagrantfile`, `Rakefile`.
 
 ### Skipped directories
 
 `.git` `node_modules` `__pycache__` `.venv` `venv` `.tox` `.mypy_cache` `.pytest_cache` `dist` `build`
+
+Use `--all` to scan them (`.git` is never walked).
+
+### Coverage
+
+Every scan prints how many files were **not** scanned and why (skipped directory, unlisted extension, binary, symlink pointing outside the folder, excluded); the full list is in the report under `not_scanned`. The exit code reflects only what was scanned.
 
 ## CI/CD Integration
 
@@ -135,6 +145,7 @@ python prompt_guard.py ./repo && echo "PASS" || echo "ALERT"
 | `0` | No relevant findings |
 | `1` | Medium severity findings |
 | `2` | Critical or high findings |
+| `3` | `--strict` only: no medium+ findings, but some files were not scanned |
 
 ## Example Output
 

@@ -1492,3 +1492,108 @@ class TestInteractiveMode:
                 pg.main()
         out = capsys.readouterr().out
         assert "Hasta luego" in out
+
+
+# =========================================================================
+# Scan coverage
+# =========================================================================
+
+
+class TestScanCoverage:
+    """Files must be scanned, or reported as not scanned."""
+
+    @staticmethod
+    def _write(root, rel, data=b"hola"):
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    @staticmethod
+    def _scan(root, extensions=None, **kwargs):
+        cov = pg.new_coverage()
+        files = pg.get_files_local(
+            str(root), extensions or pg.DEFAULT_EXTENSIONS, coverage=cov, **kwargs)
+        return {f.relative_to(root.resolve()).as_posix() for f in files}, cov
+
+    @pytest.mark.parametrize("parent", ["build", "dist", "venv", ".git-x"])
+    def test_root_under_skipped_name(self, tmp_path, parent):
+        self._write(tmp_path, f"{parent}/repo/SKILL.md")
+        files, _ = self._scan(tmp_path / parent / "repo")
+        assert files == {"SKILL.md"}
+
+    @pytest.mark.parametrize("name", [".env", ".env.local", "bin/run", "h.mjs"])
+    def test_previously_missed_files(self, tmp_path, name):
+        self._write(tmp_path, name)
+        files, _ = self._scan(tmp_path)
+        assert files == {name}
+
+    def test_skipped_dir_reported(self, tmp_path):
+        self._write(tmp_path, "dist/x.js")
+        files, cov = self._scan(tmp_path)
+        assert files == set()
+        assert cov["skipped_dirs"] == ["dist/x.js"]
+
+    def test_scan_all_includes_skipped_dirs_but_not_git(self, tmp_path):
+        self._write(tmp_path, "dist/x.js")
+        self._write(tmp_path, ".git/config")
+        files, _ = self._scan(tmp_path, scan_all=True)
+        assert files == {"dist/x.js"}
+
+    def test_binary_and_unlisted_reported(self, tmp_path):
+        self._write(tmp_path, "blob", b"\x00\x01")
+        self._write(tmp_path, "a.weird")
+        files, cov = self._scan(tmp_path)
+        assert files == set()
+        assert cov["binary"] == ["blob"]
+        assert cov["unsupported_extension"] == ["a.weird"]
+
+    def test_custom_extensions_do_not_sniff(self, tmp_path):
+        self._write(tmp_path, "run")
+        files, cov = self._scan(tmp_path, {".md"})
+        assert files == set()
+        assert cov["unsupported_extension"] == ["run"]
+
+    def test_external_symlink_not_followed(self, tmp_path):
+        secret = self._write(tmp_path, "outside/secret.md")
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / "link.md").symlink_to(secret)
+        files, cov = self._scan(repo)
+        assert files == set()
+        assert cov["external_symlinks"] == ["link.md"]
+
+    def test_report_includes_not_scanned(self):
+        cov = pg.new_coverage()
+        cov["binary"].append("blob")
+        assert pg.build_report("x", [], cov)["not_scanned"]["binary"] == ["blob"]
+
+    def test_print_coverage_hides_names(self, capsys):
+        cov = pg.new_coverage()
+        cov["binary"].append("secret-name")
+        pg.print_coverage(cov)
+        out = capsys.readouterr().out
+        assert "NOT SCANNED: 1" in out
+        assert "secret-name" not in out
+
+    def test_broken_and_looping_symlinks_reported(self, tmp_path):
+        (tmp_path / "loop").symlink_to("loop")
+        (tmp_path / "gone.md").symlink_to("nope")
+        files, cov = self._scan(tmp_path)
+        assert files == set()
+        assert sorted(cov["broken_symlinks"]) == ["gone.md", "loop"]
+
+    @pytest.mark.parametrize("strict,code", [([], 0), (["--strict"], 3)])
+    def test_only_skipped_files_writes_report(self, tmp_path, capsys, strict, code):
+        self._write(tmp_path, "repo/dist/x.js")
+        out = tmp_path / "r.json"
+        argv = ["pg", str(tmp_path / "repo"), "-o", str(out), *strict]
+        with patch.object(sys, "argv", argv), pytest.raises(SystemExit) as e:
+            pg.main()
+        assert e.value.code == code
+        assert "dist/x.js" in out.read_text(encoding="utf-8")
+        assert "no threats detected" not in capsys.readouterr().out
+
+    def test_printable_escapes_control_chars(self):
+        assert "\x1b" not in pg.printable("a\x1b[2Jb")
+        assert pg.printable("año.md") == "año.md"

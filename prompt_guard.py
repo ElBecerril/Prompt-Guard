@@ -205,6 +205,16 @@ DEFAULT_EXTENSIONS = {
     # they weren't in the original list: notebook cells, single-file
     # frontend components, env/lock files, and inline-scriptable SVG.
     ".ipynb", ".vue", ".svelte", ".env", ".lock", ".svg",
+    # Executable code and agent rule files commonly shipped with skills/repos.
+    ".mjs", ".cjs", ".rb", ".go", ".rs", ".php", ".pl", ".lua",
+    ".bash", ".zsh", ".fish", ".cmd", ".mdc",
+}
+
+# Directories skipped by default. Anything skipped here is reported in the
+# coverage summary; --all scans them too (.git is never walked).
+DEFAULT_SKIP_DIRS = {
+    ".git", "node_modules", "__pycache__", ".venv", "venv",
+    ".tox", ".mypy_cache", ".pytest_cache", "dist", "build",
 }
 
 # Extensionless files that commonly carry instructions/config as plain text
@@ -933,29 +943,120 @@ def scan_steganographic(content: str, filepath: str) -> list[dict]:
 # Module 3: Input Sources
 # ---------------------------------------------------------------------------
 
+def _looks_like_text(path: Path) -> bool:
+    """True when the first 8 KB of `path` contain no NUL byte."""
+    try:
+        with path.open("rb") as fh:
+            return b"\0" not in fh.read(8192)
+    except OSError:
+        return False
+
+
 def get_files_local(directory: str, extensions: set[str],
-                    exclude: set[str] | None = None) -> list[Path]:
-    """Recursively get files from a local directory filtered by extension."""
+                    exclude: set[str] | None = None,
+                    coverage: dict | None = None,
+                    scan_all: bool = False) -> list[Path]:
+    """Recursively get files from a local directory filtered by extension.
+
+    With the default extensions, extensionless text files (e.g. bin/run) are
+    included too. If `coverage` is given, it is filled with every file that
+    was NOT selected, grouped by reason (see new_coverage()).
+    """
     root = Path(directory).resolve()
     if not root.is_dir():
         print(f"{Fore.RED}Error: '{directory}' is not a valid directory.{Style.RESET_ALL}")
         sys.exit(1)
 
+    if coverage is None:
+        coverage = new_coverage()
+    skip_dirs = {".git"} if scan_all else set(DEFAULT_SKIP_DIRS)
+    exclude = exclude or set()
+    sniff_extensionless = extensions >= DEFAULT_EXTENSIONS
+
     files = []
-    skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv",
-                 ".tox", ".mypy_cache", ".pytest_cache", "dist", "build"}
-    if exclude:
-        skip_dirs |= exclude
     for path in root.rglob("*"):
-        if any(part in skip_dirs for part in path.parts):
+        rel_path = path.relative_to(root)
+        rel = rel_path.as_posix()
+        # Only parts *inside* the scanned root count: a repo that merely lives
+        # under a folder named "build" must not be skipped wholesale.
+        parts = rel_path.parts
+        is_link = path.is_symlink()
+        # exists() is False for broken and looping links, on every Python version.
+        if is_link and not path.exists():
+            if ".git" not in parts:
+                coverage["broken_symlinks"].append(rel)
             continue
-        rel = str(path.relative_to(root))
-        if exclude and any(rel == e or rel.replace("\\", "/") == e for e in exclude):
+        if not (is_link or path.is_file()):
             continue
-        if path.is_file() and (path.suffix.lower() in extensions
-                                or path.name in DEFAULT_EXTENSIONLESS_NAMES):
+        if ".git" in parts:
+            continue
+        if (any(part in exclude for part in parts)
+                or any(rel == e.replace("\\", "/") for e in exclude)):
+            coverage["excluded"].append(rel)
+            continue
+        if any(part in skip_dirs for part in parts[:-1]):
+            coverage["skipped_dirs"].append(rel)
+            continue
+        # A symlink in an untrusted repo can point at ~/.ssh or similar, and
+        # following it would copy that content into the report.
+        if is_link and not path.resolve().is_relative_to(root):
+            coverage["external_symlinks"].append(rel)
+            continue
+        if not path.is_file():
+            continue
+        name = path.name.lower()
+        # Path(".env").suffix is "", so dotfiles are matched by name.
+        if (path.suffix.lower() in extensions
+                or path.name in DEFAULT_EXTENSIONLESS_NAMES
+                or name in extensions
+                or (".env" in extensions and name.startswith(".env."))):
             files.append(path)
+        elif not _looks_like_text(path):
+            coverage["binary"].append(rel)
+        elif sniff_extensionless and not path.suffix:
+            files.append(path)
+        else:
+            coverage["unsupported_extension"].append(rel)
     return files
+
+
+COVERAGE_LABELS = {
+    "skipped_dirs": "in skipped directories (use --all)",
+    "unsupported_extension": "text files with unlisted extension (use --extensions)",
+    "binary": "binary files (not analyzable)",
+    "external_symlinks": "symlinks pointing outside the scanned folder",
+    "broken_symlinks": "broken or looping symlinks",
+    "excluded": "excluded with --exclude",
+}
+
+
+def count_not_scanned(coverage: dict) -> int:
+    return sum(len(v) for v in coverage.values())
+
+
+def new_coverage() -> dict:
+    """Empty record of files left out of a scan, keyed by reason."""
+    return {key: [] for key in COVERAGE_LABELS}
+
+
+def printable(text: str) -> str:
+    """Escape control and invisible characters so attacker-controlled names or
+    content cannot rewrite terminal output."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
+def print_coverage(coverage: dict):
+    """Print how many files were NOT scanned and why. Only counts are shown:
+    file names are attacker-controlled; the full list goes in the report."""
+    total = count_not_scanned(coverage)
+    if not total:
+        return
+    print(f"{Fore.YELLOW}{Style.BRIGHT}NOT SCANNED: {total} files "
+          f"-- this result does not cover them.{Style.RESET_ALL}")
+    for key, label in COVERAGE_LABELS.items():
+        if coverage[key]:
+            print(f"{Fore.YELLOW}  {len(coverage[key]):6d}  {label}{Style.RESET_ALL}")
+    print()
 
 
 def clone_github_repo(url: str) -> str:
@@ -1075,7 +1176,8 @@ def compute_file_score(detections: list[dict]) -> int:
     return min(raw, 100)
 
 
-def build_report(source: str, results: list[dict]) -> dict:
+def build_report(source: str, results: list[dict],
+                 coverage: dict | None = None) -> dict:
     """Build the full JSON report structure."""
     flagged = [r for r in results if r["score"] > 0]
     summary = {"critical": 0, "high": 0, "medium": 0, "low": 0}
@@ -1090,6 +1192,7 @@ def build_report(source: str, results: list[dict]) -> dict:
         "total_files": len(results),
         "files_flagged": len(flagged),
         "summary": summary,
+        "not_scanned": coverage or new_coverage(),
         "findings": [
             {
                 "file": r["file"],
@@ -1122,12 +1225,18 @@ def print_banner():
     print()
 
 
-def print_results(results: list[dict], verbose: bool = False):
+def print_results(results: list[dict], verbose: bool = False,
+                  not_scanned: int = 0):
     """Print scan results to terminal with colors."""
     flagged = [r for r in results if r["score"] > 0]
     safe = [r for r in results if r["score"] == 0]
 
     if not flagged and not verbose:
+        if not_scanned:
+            print(f"\n{Fore.YELLOW}{Style.BRIGHT}No threats in the {len(results)} "
+                  f"scanned files -- INCOMPLETE: {not_scanned} not scanned."
+                  f"{Style.RESET_ALL}\n")
+            return
         print(f"\n{Fore.GREEN}{Style.BRIGHT}All {len(results)} files scanned -- "
               f"no threats detected.{Style.RESET_ALL}\n")
         return
@@ -1140,7 +1249,7 @@ def print_results(results: list[dict], verbose: bool = False):
     for r in sorted(flagged, key=lambda x: x["score"], reverse=True):
         color = classify_color(r["classification"])
         print(f"  {color}{r['classification']:12s}{Style.RESET_ALL} "
-              f"[score {r['score']:3d}]  {r['file']}")
+              f"[score {r['score']:3d}]  {printable(r['file'])}")
         for d in r["detections"]:
             sev_color = classify_color(
                 "CRITICAL" if d["severity"] == "critical"
@@ -1149,15 +1258,15 @@ def print_results(results: list[dict], verbose: bool = False):
                 else "SAFE"
             )
             print(f"    {sev_color}  L{d['line']:<5d} [{d['severity'].upper():8s}] "
-                  f"{d['description']}{Style.RESET_ALL}")
-            print(f"             {Fore.WHITE}{d['content'][:120]}{Style.RESET_ALL}")
+                  f"{printable(d['description'])}{Style.RESET_ALL}")
+            print(f"             {Fore.WHITE}{printable(d['content'][:120])}{Style.RESET_ALL}")
         print()
 
     # Show safe files if verbose
     if verbose and safe:
         print(f"  {Fore.GREEN}--- Safe files ({len(safe)}) ---{Style.RESET_ALL}")
         for r in safe:
-            print(f"    {Fore.GREEN}SAFE          [score   0]  {r['file']}{Style.RESET_ALL}")
+            print(f"    {Fore.GREEN}SAFE          [score   0]  {printable(r['file'])}{Style.RESET_ALL}")
         print()
 
     # Summary
@@ -1332,7 +1441,8 @@ def _interactive_scan_folder():
     try:
         print(f"\n{Fore.CYAN}  Scanning: {source}{Style.RESET_ALL}")
         print(f"{Fore.CYAN}  Extensions: {', '.join(sorted(extensions))}{Style.RESET_ALL}")
-        files = get_files_local(scan_dir, extensions)
+        coverage = new_coverage()
+        files = get_files_local(scan_dir, extensions, coverage=coverage)
         print(f"{Fore.CYAN}  Files found: {len(files)}{Style.RESET_ALL}\n")
 
         results = []
@@ -1340,19 +1450,19 @@ def _interactive_scan_folder():
         if commit_result:
             results.append(commit_result)
 
-        if not files and not commit_result:
+        if not files:
             print(f"{Fore.YELLOW}  No files matched the given extensions.{Style.RESET_ALL}")
-            return
 
         for i, fpath in enumerate(files, 1):
-            print(f"\r  Scanning [{i}/{len(files)}] {fpath.name[:40]:<40s}",
+            print(f"\r  Scanning [{i}/{len(files)}] {printable(fpath.name)[:40]:<40s}",
                   end="", flush=True)
             results.append(scan_file(fpath, base_dir))
         print("\r" + " " * 80 + "\r", end="")
 
-        print_results(results)
+        print_results(results, not_scanned=count_not_scanned(coverage))
+        print_coverage(coverage)
 
-        report = build_report(source, results)
+        report = build_report(source, results, coverage)
         report_path = Path("report.json")
         report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False),
                                encoding="utf-8")
@@ -1448,6 +1558,14 @@ Examples:
                         help="Comma-separated list of files or directories to "
                              "exclude (e.g. docs,setup.py,tests)")
 
+    parser.add_argument("--all", "-a", action="store_true",
+                        help="Also scan normally skipped directories "
+                             "(node_modules, dist, build, venv...)")
+
+    parser.add_argument("--strict", action="store_true",
+                        help="Exit with code 3 if any file was not scanned "
+                             "and nothing worse was found")
+
     args = parser.parse_args()
     print_banner()
 
@@ -1483,7 +1601,9 @@ Examples:
         print(f"{Fore.CYAN}Scanning: {args.source}{Style.RESET_ALL}")
         print(f"{Fore.CYAN}Extensions: {', '.join(sorted(extensions))}{Style.RESET_ALL}")
         print(f"{Fore.CYAN}Max file size: {args.max_size:.1f}MB{Style.RESET_ALL}")
-        files = get_files_local(scan_dir, extensions, exclude)
+        coverage = new_coverage()
+        files = get_files_local(scan_dir, extensions, exclude,
+                                coverage=coverage, scan_all=args.all)
         print(f"{Fore.CYAN}Files found: {len(files)}{Style.RESET_ALL}\n")
 
         results = []
@@ -1493,21 +1613,22 @@ Examples:
         if commit_result:
             results.append(commit_result)
 
-        if not files and not commit_result:
+        if not files:
             print(f"{Fore.YELLOW}No files matched the given extensions.{Style.RESET_ALL}")
-            return
 
         # Scan each file
         for i, fpath in enumerate(files, 1):
-            print(f"\r  Scanning [{i}/{len(files)}] {fpath.name[:40]:<40s}", end="", flush=True)
+            print(f"\r  Scanning [{i}/{len(files)}] {printable(fpath.name)[:40]:<40s}", end="", flush=True)
             results.append(scan_file(fpath, base_dir, max_size))
         print("\r" + " " * 80 + "\r", end="")
 
         # Print results
-        print_results(results, verbose=args.verbose)
+        print_results(results, verbose=args.verbose,
+                      not_scanned=count_not_scanned(coverage))
+        print_coverage(coverage)
 
         # Write report
-        report = build_report(args.source, results)
+        report = build_report(args.source, results, coverage)
         report_path = Path(args.output)
         report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False),
                                encoding="utf-8")
@@ -1523,6 +1644,8 @@ Examples:
         sys.exit(2)
     if report["summary"]["medium"] > 0:
         sys.exit(1)
+    if args.strict and count_not_scanned(coverage):
+        sys.exit(3)
     sys.exit(0)
 
 
