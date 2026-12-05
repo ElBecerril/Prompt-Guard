@@ -164,7 +164,7 @@ PATTERNS = {
             (r"href\s*=\s*[\"']data:", "html_data_link", "Data URI link detected"),
             (r"href\s*=\s*[\"']javascript:", "html_javascript_link",
              "JavaScript URI link detected"),
-            (r"<[a-z](?:[^<>\"']|\"[^\"]{0,300}\"|'[^']{0,300}'){0,500}?(?<=[\s/\"'])on[a-z]{3,40}\s{0,20}=(?!\s{0,20}\{)", "html_event_handler",
+            (r"<[a-z](?:[^<>\"']|\"[^\"]{0,300}\"|'[^']{0,300}'){0,500}?(?<=[\s/\"'])on[a-z]{3,40}\s{0,20}=", "html_event_handler",
              "Inline event handler detected"),
             # Fake conversation turns smuggled into structured data
             (r"[\"']role[\"']\s*:\s*[\"'](?:system|tool|function)[\"']",
@@ -249,6 +249,38 @@ for _severity, _category in PATTERNS.items():
             continue
 
 
+HTML_TAG_OPEN = re.compile(r"<[a-z]", re.IGNORECASE)
+KNOWN_EVENT_HANDLER = re.compile(
+    r"(?<=[\s/\"'])on(?:abort|animationend|animationstart|beforeunload|blur|change|"
+    r"click|contextmenu|dblclick|drag|drop|error|focus|focusin|hashchange|input|"
+    r"keydown|keypress|keyup|load|message|mousedown|mouseenter|mousemove|mouseout|"
+    r"mouseover|mouseup|pageshow|paste|pointerdown|pointerenter|pointerover|scroll|"
+    r"submit|toggle|touchstart|transitionend|unload|wheel)\s{0,20}=", re.IGNORECASE)
+
+
+def find_padded_event_handlers(lines: list[str], seen: set) -> list[dict]:
+    """Known handlers after a tag opening that the bounded regex gave up on
+    (huge attribute values, hundreds of filler attributes)."""
+    findings = []
+    for line_num, line in enumerate(lines, 1):
+        if ("html_event_handler", line_num) in seen:
+            continue
+        tag = HTML_TAG_OPEN.search(line)
+        handler = tag and KNOWN_EVENT_HANDLER.search(line, tag.end())
+        # Closer handlers are within the regex's reach: it already decided.
+        if handler and handler.start() - tag.start() > 300:
+            findings.append({
+                "type": "direct_pattern",
+                "severity": "medium",
+                "score": SEVERITY_SCORES["medium"],
+                "line": line_num,
+                "content": line[max(0, handler.start() - 100):handler.start() + 100].strip(),
+                "pattern_matched": "html_event_handler",
+                "description": "Inline event handler detected",
+            })
+    return findings
+
+
 def scan_direct_patterns(content: str, filepath: str) -> list[dict]:
     """Scan file content against all pre-compiled pattern categories."""
     findings = []
@@ -322,6 +354,7 @@ def scan_direct_patterns(content: str, filepath: str) -> list[dict]:
                     "pattern_matched": entry["name"],
                     "description": f"{entry['desc']} (match spans multiple lines)",
                 })
+    findings.extend(find_padded_event_handlers(lines, raw_matches))
     return findings
 
 
@@ -386,7 +419,8 @@ CYRILLIC_HOMOGLYPHS = {
     "\u041d": "H", "\u041a": "K", "\u041c": "M", "\u041e": "O",
     "\u0420": "P", "\u0422": "T", "\u0425": "X", "\u0430": "a",
     "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c",
-    "\u0443": "y", "\u0445": "x",
+    "\u0443": "y", "\u0445": "x", "\u0405": "S", "\u0406": "I",
+    "\u0408": "J", "\u0455": "s", "\u0456": "i", "\u0458": "j",
 }
 
 GREEK_HOMOGLYPHS = {
@@ -793,6 +827,43 @@ def detect_bidi_override(content: str) -> list[dict]:
     return findings
 
 
+def _looks_like_spoofing(line: str, homoglyphs: dict) -> bool:
+    """False when the lookalikes are just ordinary text in their own script.
+
+    A word mixing them with Latin letters is spoofing. A word made only of
+    lookalikes needs a neighbouring word that proves the same script, and if
+    longer than one letter it must not touch a Latin word.
+    """
+    words = []  # (scripts, scripts proven by a non-lookalike, only lookalikes, length)
+    for word in re.findall(r"[^\W\d_]+", line):
+        scripts = {unicodedata.name(c, "UNKNOWN").split()[0] for c in word}
+        proof = {unicodedata.name(c, "UNKNOWN").split()[0]
+                 for c in word if c not in homoglyphs}
+        if "LATIN" in scripts and any(c in homoglyphs for c in word):
+            return True
+        words.append((scripts, proof, not proof, len(word)))
+
+    def nearest(sequence):
+        """For each word, the closest earlier one that is not lookalike-only."""
+        last, out = None, []
+        for entry in sequence:
+            out.append(last)
+            if not entry[2]:
+                last = entry
+        return out
+
+    for entry, left, right in zip(words, nearest(words), nearest(words[::-1])[::-1]):
+        scripts, _, imitator, length = entry
+        if not imitator:
+            continue
+        near = [n for n in (left, right) if n]
+        if not any(scripts <= n[1] for n in near):
+            return True
+        if length > 1 and any("LATIN" in n[0] for n in near):
+            return True
+    return False
+
+
 def detect_homoglyphs(content: str) -> list[dict]:
     """Detect Unicode homoglyphs (Cyrillic/Greek chars that look Latin)."""
     findings = []
@@ -808,15 +879,18 @@ def detect_homoglyphs(content: str) -> list[dict]:
                     f"'{all_homoglyphs[char]}'"
                 )
         if found_in_line:
+            spoof = _looks_like_spoofing(line, all_homoglyphs)
+            severity = "medium" if spoof else "low"
             findings.append({
                 "type": "encoding",
-                "severity": "medium",
-                "score": SEVERITY_SCORES["medium"],
+                "severity": severity,
+                "score": SEVERITY_SCORES[severity],
                 "line": line_num,
                 "content": "; ".join(found_in_line[:5]),
                 "pattern_matched": "unicode_homoglyphs",
-                "description": f"Unicode homoglyph(s) detected -- characters from "
-                               f"non-Latin scripts that visually resemble Latin letters",
+                "description": "Unicode homoglyph(s) detected -- characters from "
+                               "non-Latin scripts that visually resemble Latin letters"
+                               if spoof else "Text in a non-Latin script",
             })
     return findings
 
@@ -2000,16 +2074,55 @@ SCRIPT_IS_TEXT_EXTENSIONS = {
 }
 
 
+# A backtick inside a quoted HTML attribute does not open a code span.
+BACKTICK_IN_ATTRIBUTE = re.compile(
+    r"<[a-zA-Z](?:[^<>\"'`]|\"[^\"`]*\"|'[^'`]*')*(?:\"[^\"`]*`|'[^'`]*`)")
+
+JSX_EXTENSIONS = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".vue", ".svelte"}
+
+
+def soften_jsx_handlers(detections: list[dict], rel_path: str,
+                        content: str) -> list[dict]:
+    """`onClick={fn}` is ordinary JSX; in HTML the braces would run as script."""
+    if Path(rel_path).suffix.lower() not in JSX_EXTENSIONS:
+        return detections
+    lines = content.split("\n")
+
+    def only_braces(number: int) -> bool:
+        values = re.findall(r"\bon[a-z]{3,40}\s{0,20}=\s{0,20}(\S?)",
+                            lines[number - 1], re.IGNORECASE)
+        return bool(values) and all(v == "{" for v in values)
+
+    return [
+        {**d, "severity": "low", "score": SEVERITY_SCORES["low"],
+         "description": "JSX event handler"}
+        if d["pattern_matched"] == "html_event_handler" and only_braces(d["line"])
+        else d
+        for d in detections
+    ]
+
+
 def _markdown_script_is_code(lines: list[str]) -> set[int]:
     """Line numbers where every "<script" sits in a fenced block or inline code.
     Anything doubtful is left out, so it keeps its severity."""
     inert: set[int] = set()
     fence = ""
+    html_block = False
     for number, line in enumerate(lines, 1):
         stripped = line.lstrip(" ")
         marker = stripped[:3]
-        if len(line) - len(stripped) <= 3 and marker in ("```", "~~~"):
-            run = stripped[:len(stripped) - len(stripped.lstrip(marker[0]))]
+        if not fence:
+            if not stripped.strip():
+                html_block = False
+            elif (re.match(r"<[a-zA-Z!/?]", stripped)
+                    and not re.fullmatch(r"<!--.*-->\s*", stripped)):
+                html_block = True
+        run = stripped[:len(stripped) - len(stripped.lstrip(marker[:1]))] if marker else ""
+        if (len(line) - len(stripped) <= 3 and marker in ("```", "~~~")
+                # a backtick fence cannot have a backtick in its info string
+                and (fence or marker == "~~~" or "`" not in stripped[len(run):])):
+            if html_block:
+                return set()  # fences here may be plain HTML text: trust none
             if not fence:
                 fence = run
             elif run.startswith(fence) and not stripped[len(run):].strip():
@@ -2024,6 +2137,7 @@ def _markdown_script_is_code(lines: list[str]) -> set[int]:
         # not code; an escaped backtick does not open a span either.
         segments = line.split("`")
         if (len(segments) % 2 == 1 and "\\`" not in line
+                and len(line) <= 2000 and not BACKTICK_IN_ATTRIBUTE.search(line)
                 and not stripped.startswith("<")
                 and not any("<script" in x.lower() for x in segments[0::2])):
             inert.add(number)
@@ -2087,14 +2201,15 @@ def scan_file(filepath: Path, base_dir: Path, max_size: int = DEFAULT_MAX_FILE_S
     detections = []
     detections.extend(scan_direct_patterns(content, rel_path))
     detections.extend(scan_steganographic(content, rel_path))
+    detections = soften_inert_script_tags(detections, rel_path, content)
+    detections = soften_jsx_handlers(detections, rel_path, content)
     if (detect_encoding(data) or "").startswith(("utf-16", "utf-32")):
         # A crafted prefix can fake UTF-16 while a UTF-8 reader sees the text.
         plain = data.decode("utf-8", errors="replace").replace("\0", "")
-        found = {d["pattern_matched"] for d in detections}
+        found = {(d["pattern_matched"], d["severity"]) for d in detections}
         detections.extend(
             d for d in scan_direct_patterns(plain, rel_path)
-            if d["pattern_matched"] not in found)
-    detections = soften_inert_script_tags(detections, rel_path, content)
+            if (d["pattern_matched"], d["severity"]) not in found)
     detections.extend(scan_filename(filepath, rel_path))
 
     if truncated:
