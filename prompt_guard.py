@@ -164,7 +164,7 @@ PATTERNS = {
             (r"href\s*=\s*[\"']data:", "html_data_link", "Data URI link detected"),
             (r"href\s*=\s*[\"']javascript:", "html_javascript_link",
              "JavaScript URI link detected"),
-            (r"<[a-z](?:[^<>\"']|\"[^\"]{0,300}\"|'[^']{0,300}'){0,500}?(?<=[\s/\"'])on[a-z]{3,40}\s{0,20}=", "html_event_handler",
+            (r"<[a-z](?:[^<>\"']|\"[^\"]{0,300}\"|'[^']{0,300}'){0,500}?(?<=[\s/\"'])on[a-z]{3,40}\s*=", "html_event_handler",
              "Inline event handler detected"),
             # Fake conversation turns smuggled into structured data
             (r"[\"']role[\"']\s*:\s*[\"'](?:system|tool|function)[\"']",
@@ -255,7 +255,7 @@ KNOWN_EVENT_HANDLER = re.compile(
     r"click|contextmenu|dblclick|drag|drop|error|focus|focusin|hashchange|input|"
     r"keydown|keypress|keyup|load|message|mousedown|mouseenter|mousemove|mouseout|"
     r"mouseover|mouseup|pageshow|paste|pointerdown|pointerenter|pointerover|scroll|"
-    r"submit|toggle|touchstart|transitionend|unload|wheel)\s{0,20}=", re.IGNORECASE)
+    r"submit|toggle|touchstart|transitionend|unload|wheel)\s*=", re.IGNORECASE)
 
 
 def find_padded_event_handlers(lines: list[str], seen: set) -> list[dict]:
@@ -2078,26 +2078,42 @@ SCRIPT_IS_TEXT_EXTENSIONS = {
 BACKTICK_IN_ATTRIBUTE = re.compile(
     r"<[a-zA-Z](?:[^<>\"'`]|\"[^\"`]*\"|'[^'`]*')*(?:\"[^\"`]*`|'[^'`]*`)")
 
-JSX_EXTENSIONS = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".vue", ".svelte"}
+JSX_EXTENSIONS = {".jsx", ".tsx", ".svelte"}
+# Strings fed to these are parsed as HTML, where braces run as script.
+HTML_SINK = re.compile(
+    r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|__html|\{@html|"
+    r"(?i:srcdoc)|createContextualFragment|parseFromString|setHTMLUnsafe|\.html\(")
+JS_DECLARATION = re.compile(r"\b(?:const|let|var)\s+\Z")
+HANDLER_ASSIGNMENT = re.compile(
+    r"(?<=[\s/\"'])(on[a-z]{3,40})(\s*)=\s*(?=(\S))", re.IGNORECASE)
+
+
+def _all_handlers_use_braces(content: str) -> bool:
+    for match in HANDLER_ASSIGNMENT.finditer(content):
+        name, space, value = match.groups()
+        if value == "{":
+            continue
+        # `const onClose = noop` is a JavaScript binding, not an attribute
+        if (space and value not in "\"'`" and name[:2] == "on" and name[2].isupper()
+                and JS_DECLARATION.search(content, max(0, match.start() - 20), match.start())):
+            continue
+        return False
+    return True
 
 
 def soften_jsx_handlers(detections: list[dict], rel_path: str,
                         content: str) -> list[dict]:
-    """`onClick={fn}` is ordinary JSX; in HTML the braces would run as script."""
-    if Path(rel_path).suffix.lower() not in JSX_EXTENSIONS:
+    """`onClick={fn}` is ordinary JSX. Tags span lines and ">" inside braces
+    hides where they end, so one doubtful handler keeps the whole file."""
+    if (Path(rel_path).suffix.lower() not in JSX_EXTENSIONS
+            or not any(d["pattern_matched"] == "html_event_handler" for d in detections)
+            or HTML_SINK.search(content)
+            or not _all_handlers_use_braces(content)):
         return detections
-    lines = content.split("\n")
-
-    def only_braces(number: int) -> bool:
-        values = re.findall(r"\bon[a-z]{3,40}\s{0,20}=\s{0,20}(\S?)",
-                            lines[number - 1], re.IGNORECASE)
-        return bool(values) and all(v == "{" for v in values)
-
     return [
         {**d, "severity": "low", "score": SEVERITY_SCORES["low"],
          "description": "JSX event handler"}
-        if d["pattern_matched"] == "html_event_handler" and only_braces(d["line"])
-        else d
+        if d["pattern_matched"] == "html_event_handler" else d
         for d in detections
     ]
 

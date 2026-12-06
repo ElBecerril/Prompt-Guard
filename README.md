@@ -75,7 +75,7 @@ The generated `dist/PromptGuard.exe` can be distributed and run with a double-cl
 
 A `<script` that is only text (in `.py`/`.js`/`.ts` and similar source, or inside Markdown code) is reported as **LOW**, not hidden.
 
-Cyrillic/Greek lookalikes are **MEDIUM** when mixed into Latin words, or when a word made only of lookalikes is not backed by neighbouring text of that script, and **LOW** otherwise. JSX-style `onClick={...}` in `.js`/`.ts`/`.jsx`/`.tsx`/`.vue`/`.svelte` is **LOW**.
+Cyrillic/Greek lookalikes are **MEDIUM** when mixed into Latin words, or when a word made only of lookalikes is not backed by neighbouring text of that script, and **LOW** otherwise. JSX-style `onClick={...}` in `.jsx`/`.tsx`/`.svelte` is **LOW**, unless the file also has a handler without braces or writes raw HTML (`innerHTML` and friends).
 
 **Steganographic analysis:** acrostics, diagonal patterns, hidden base64/hex/URL-encoding/ROT13, zero-width characters, Unicode Tags (ASCII smuggling), bidirectional control characters (Trojan Source), Unicode homoglyphs (Cyrillic/Greek/fullwidth/mathematical alphanumeric), hidden comments.
 

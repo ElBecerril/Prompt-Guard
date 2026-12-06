@@ -2035,3 +2035,60 @@ class TestReviewEvasions:
     ])
     def test_vouching_letter_far_away(self, line):
         assert pg.detect_homoglyphs(line)[0]["severity"] == "medium"
+
+
+class TestMultilineJsxHandlers:
+    @staticmethod
+    def _severities(tmp_path, text):
+        f = tmp_path / "a.tsx"
+        f.write_text(text, encoding="utf-8")
+        return [d["severity"] for d in pg.scan_file(f, tmp_path)["detections"]
+                if d["pattern_matched"] == "html_event_handler"]
+
+    @pytest.mark.parametrize("text", [
+        '<button\n  type="button"\n  onClick={() => go(1)}\n>',
+        '<input\n  onChange=\n    {set}\n/>',
+    ])
+    def test_braces_across_lines_are_low(self, tmp_path, text):
+        assert self._severities(tmp_path, text) == ["low"]
+
+    @pytest.mark.parametrize("text", [
+        '<img\n  src="a"\n  onerror="alert(1)">',
+        '<img\n  onClick={go}\n  onerror="alert(1)">',
+        '<img\n  onClick={() => a > b}\n  title="<b"\n  onerror="alert(1)">',
+    ])
+    def test_string_handler_stays_medium(self, tmp_path, text):
+        assert self._severities(tmp_path, text) == ["medium"]
+
+
+class TestJsxSofteningEvasions:
+    @staticmethod
+    def _severities(tmp_path, name, text):
+        f = tmp_path / name
+        f.write_text(text, encoding="utf-8")
+        return {d["severity"] for d in pg.scan_file(f, tmp_path)["detections"]
+                if d["pattern_matched"] == "html_event_handler"}
+
+    @pytest.mark.parametrize("name, text", [
+        ("a.tsx", '<img onClick={x} title="' + "a" * 2100 + '" onerror="alert(1)">'),
+        ("a.tsx", '<img onClick={x} ' + "b " * 1100 + 'onerror="alert(1)">'),
+        ("a.tsx", '<img onClick={x}\n title="' + "a" * 2100 + '"\n onerror="alert(1)">'),
+        ("a.tsx", "el.innerHTML = '<img src=x onerror={alert(1)}>';"),
+        ("a.js", "x = '<img src=x onerror={alert(1)}>';"),
+        ("a.vue", "<template><img src=x onerror={alert(1)}></template>"),
+        ("a.tsx", '<img onClick={x} onerror' + " " * 21 + '="alert(1)">'),
+        ("a.tsx", '<img onClick={x} ONERROR = alert(1)>'),
+        ("a.tsx", "<img src=x onError =alert(1)>"),
+        ("a.svelte", "<button onclick={go}>x</button>\n<img src=x onError =alert(1)>"),
+        ("a.svelte", "<button onclick={go}/>\n{@html '<img src=x onerror={alert(1)}>'}"),
+        ("a.tsx", "<iframe srcDoc={'<img src=x onerror={alert(1)}>'} />"),
+        ("a.tsx", "r.createContextualFragment('<img src=x onerror={alert(1)}>')"),
+        ("a.tsx", "p.parseFromString('<img src=x onerror={alert(1)}>', 'text/html')"),
+        ("a.html", '<img src=x onerror' + " " * 3000 + '="alert(1)">'),
+    ])
+    def test_stays_medium(self, tmp_path, name, text):
+        assert self._severities(tmp_path, name, text) == {"medium"}
+
+    def test_js_bindings_do_not_block_softening(self, tmp_path):
+        text = "const onClose = noop;\n<button onClick={onClose}>"
+        assert self._severities(tmp_path, "a.tsx", text) == {"low"}
